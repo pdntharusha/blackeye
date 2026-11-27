@@ -1,0 +1,507 @@
+"""
+BLACKEYE - AI CCTV
+- Splits each dual-lens feed into 2 views (2 cameras -> 4 views)
+- People (with pose skeleton) and vehicles on every view
+- Gate view: IN / OUT counting, number plates, snapshots, Sinhala voice announcements
+- Behaviour AI: loitering, falls, fights, fence climbing
+- Night guard: intruder -> camera siren + voice warning + Telegram photo
+- PTZ auto-tracking on the moving lenses, back to start 2 s after losing the person
+- Telegram bot (+ Sinhala daily report), phone view by QR code (Wi-Fi or Tailscale)
+- Everything is logged to blackeye.db (see report.py)
+
+Run with terminal:     py blackeye.py
+Run without terminal:  double-click BlackEYE.pyw
+Keys: M = phone QR code, Q = quit
+"""
+import sys, os
+if sys.stdout is None:                                  # started with pythonw (no terminal)
+    sys.stdout = sys.stderr = open(os.devnull, "w")
+import warnings; warnings.filterwarnings("ignore")
+import re, io, json, time, queue, signal, sqlite3, datetime, threading, collections, contextlib
+import cv2, numpy as np
+import hud
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(HERE, "blackeye.db")
+cfg = json.load(open(os.path.join(HERE, "config.json"), encoding="utf-8"))
+# server mode: no screen attached (Ubuntu server) -> no window, everything via phone/browser/Telegram
+HEADLESS = cfg.get("headless", "auto")
+if HEADLESS == "auto":
+    HEADLESS = sys.platform.startswith("linux") and not os.environ.get("DISPLAY")
+RUNNING = True
+def _stop(*_):
+    global RUNNING
+    RUNNING = False
+signal.signal(signal.SIGTERM, _stop)
+
+splash = hud.Splash(HEADLESS)
+splash.animate(1.5, logo=False)
+splash.boot("INITIALIZING BLACKEYE CORE"); splash.animate(0.6)
+splash.boot("LOADING AI ENGINE (YOLO) ...", "..")
+from ultralytics import YOLO
+splash.boot("AI ENGINE READY")
+splash.boot("LOADING PLATE READER (OCR) ...", "..")
+import easyocr
+from blackeye_test import find_streams, Reader
+from ptz import PTZ, AutoTracker
+from webserver import Web
+from behavior import Behavior
+import alerts as AL
+
+GATE = cfg.get("gate_tile", 1) - 1          # which view is the gate (1-4)
+LINE = cfg.get("gate_line", 0.6)            # line position, 0 = top, 1 = bottom
+IN_DIR = cfg.get("in_direction", "down")    # moving "down" or "up" across line = IN
+USE_POSE = cfg.get("pose", True)
+INFER = cfg.get("infer_size", 640)          # smaller (416/320) = faster on weak CPUs
+SNAP = os.path.join(HERE, "snapshots")
+os.makedirs(SNAP, exist_ok=True)
+
+PERSON = 0
+VEHICLES = {2: "car", 3: "motorbike", 5: "bus", 7: "truck"}
+
+# ---------- database ----------
+db = sqlite3.connect(DB_PATH)
+db.execute("""CREATE TABLE IF NOT EXISTS events(
+    id INTEGER PRIMARY KEY, time TEXT, kind TEXT, direction TEXT, plate TEXT, snapshot TEXT)""")
+db.execute("""CREATE TABLE IF NOT EXISTS alerts(
+    id INTEGER PRIMARY KEY, time TEXT, type TEXT, view INTEGER, snapshot TEXT)""")
+db.commit()
+splash.boot("DATABASE CONNECTED")
+
+def save_snap(img, name):
+    t = datetime.datetime.now()
+    path = os.path.join(SNAP, f"{t:%Y%m%d_%H%M%S}_{name}.jpg")
+    if img is not None and img.size:
+        cv2.imwrite(path, img)
+    return t, path
+
+def log_event(kind, direction, crop):
+    t, path = save_snap(crop, f"{kind}_{direction}")
+    cur = db.execute("INSERT INTO events(time,kind,direction,plate,snapshot) VALUES(?,?,?,?,?)",
+                     (t.strftime("%Y-%m-%d %H:%M:%S"), kind, direction, None, path))
+    db.commit()
+    return cur.lastrowid
+
+def stats():
+    today = datetime.date.today().isoformat() + "%"
+    q = lambda k, d: db.execute(f"SELECT COUNT(*) FROM events WHERE {k} AND direction=? AND time LIKE ?",
+                                (d, today)).fetchone()[0]
+    inside = db.execute("""SELECT COUNT(*) FROM (SELECT plate, direction, MAX(time) FROM events
+                           WHERE kind!='person' AND plate IS NOT NULL GROUP BY plate)
+                           WHERE direction='IN'""").fetchone()[0]
+    P, V = "kind='person'", "kind!='person'"
+    s = (q(P, "IN"), q(P, "OUT"), q(V, "IN"), q(V, "OUT"), inside)
+    ev = db.execute("SELECT time, kind, direction, plate FROM events ORDER BY id DESC LIMIT 12").fetchall()
+    n_alerts = db.execute("SELECT COUNT(*) FROM alerts WHERE time LIKE ?", (today,)).fetchone()[0]
+    return s, ev, n_alerts
+
+# ---------- number plates (Sri Lanka format) ----------
+ocr = easyocr.Reader(["en"], gpu=cfg.get("gpu", False), verbose=False)
+splash.boot("PLATE READER ARMED")
+PLATE_RE = re.compile(r"([A-Z]{2})?([A-Z]{2,3}|\d{2,3})(\d{4})")
+
+def read_plate(crop):
+    if crop.shape[1] < 100:          # too small to read
+        return None
+    big = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    gray = cv2.cvtColor(big, cv2.COLOR_BGR2GRAY)
+    texts = ocr.readtext(gray, detail=0, allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+    for t in texts + ["".join(texts)]:
+        m = PLATE_RE.search(t.replace("-", "").replace(" ", "").upper())
+        if m:
+            prov, mid, num = m.groups()
+            return f"{prov + ' ' if prov else ''}{mid}-{num}"   # e.g. WP CAB-1234
+    return None
+
+# plates are read in a background thread so a slow CPU doesn't freeze the video
+plates = collections.defaultdict(collections.Counter)
+ocr_q = queue.Queue(maxsize=1)
+
+def ocr_worker():
+    while True:
+        key, crop = ocr_q.get()
+        try:
+            p = read_plate(crop)
+            if p:
+                plates[key][p] += 1
+        except Exception:
+            pass
+
+# ---------- AI models (OpenVINO = 2-3x faster on Intel CPUs) ----------
+def load_model(name):
+    if not cfg.get("openvino", False):
+        return YOLO(name)
+    target = os.path.join(HERE, f"{os.path.splitext(name)[0]}_{INFER}_openvino_model")
+    if not os.path.isdir(target):
+        splash.boot(f"OPTIMISING {name} FOR THIS CPU (one time, ~1 min) ...", "..")
+        os.rename(YOLO(name).export(format="openvino", imgsz=INFER), target)
+    return YOLO(target)
+
+# ---------- split dual-lens frame ----------
+def split(frame, mode):
+    h, w = frame.shape[:2]
+    if mode == "auto":
+        mode = "vertical" if h > w * 0.75 else ("horizontal" if w > h * 2.5 else "none")
+    if mode == "vertical":
+        return [frame[: h // 2], frame[h // 2:]]          # top lens / bottom lens
+    if mode == "horizontal":
+        return [frame[:, : w // 2], frame[:, w // 2:]]    # left lens / right lens
+    return [frame]
+
+# ---------- motion detection ----------
+MOTION_ON = cfg.get("motion", True)
+MOTION_MIN = 320 * 180 * cfg.get("motion_sensitivity", 0.004)
+mog = {}
+
+def motion_boxes(i, tile):
+    g = cv2.GaussianBlur(cv2.cvtColor(cv2.resize(tile, (320, 180)), cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    if i not in mog:
+        mog[i] = cv2.createBackgroundSubtractorMOG2(300, 25, False)
+    m = cv2.dilate(mog[i].apply(g), None, iterations=2)
+    cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    return [(x * 2, y * 2, (x + w) * 2, (y + h) * 2)
+            for x, y, w, h in (cv2.boundingRect(c) for c in cnts if cv2.contourArea(c) > MOTION_MIN)]
+
+# ---------- night guard ----------
+NIGHT = cfg.get("night", {})
+
+def is_night():
+    if not NIGHT.get("enabled", True):
+        return False
+    now = datetime.datetime.now().strftime("%H:%M")
+    a, b = NIGHT.get("start", "22:00"), NIGHT.get("end", "06:00")
+    return (a <= now or now < b) if a > b else (a <= now < b)
+
+# ---------- alerts hub ----------
+VCFG, TCFG = cfg.get("voice", {}), cfg.get("telegram", {})
+voice = AL.Voice(HERE, VCFG.get("voice", "si-LK-ThiliniNeural"), VCFG.get("enabled", True))
+siren = AL.Siren([c["ip"] for c in cfg["cameras"]], cfg.get("tapo_cloud_password", ""),
+                 NIGHT.get("siren_seconds", 10))
+ALERT_TEXT = {  # type: (screen text, Sinhala Telegram text, Sinhala voice)
+    "intruder":  ("NIGHT INTRUDER",  "🚨 රාත්‍රී ආගන්තුකයෙක්!",     "අවවාදයයි! ඔබව කැමරාවෙන් පටිගත වෙනවා. වහාම ඉවත් වන්න."),
+    "loitering": ("LOITERING",       "⏳ කෙනෙක් දිගු වේලාවක් රැඳී සිටී", "කරුණාකර මෙතන රැඳී නොසිටින්න."),
+    "fall":      ("PERSON FALLEN",   "🆘 කෙනෙක් වැටී ඇත!",          "අවධානයට! කෙනෙක් වැටිලා. කරුණාකර පරීක්ෂා කරන්න."),
+    "fight":     ("POSSIBLE FIGHT",  "⚠️ ගැටුමක් විය හැක!",           "අවවාදයයි! ගැටුමක් හඳුනාගෙන ඇත."),
+    "climbing":  ("FENCE CLIMBING",  "🧗 කෙනෙක් තාප්පය නගිනවා!",     "අවවාදයයි! තාප්පයෙන් බසින්න. ඔබව පටිගත වෙනවා."),
+}
+last_alert_at = {}
+current_alert = {"text": None, "until": 0, "views": {}}
+tg = None
+
+def raise_alert(kind, view, frame, cooldown=90):
+    key = (kind, view)
+    now = time.time()
+    if now - last_alert_at.get(key, 0) < cooldown:
+        return
+    last_alert_at[key] = now
+    screen, si_text, si_voice = ALERT_TEXT[kind]
+    t, path = save_snap(frame, f"ALERT_{kind}_cam{view + 1}")
+    db.execute("INSERT INTO alerts(time,type,view,snapshot) VALUES(?,?,?,?)",
+               (t.strftime("%Y-%m-%d %H:%M:%S"), kind, view + 1, path)); db.commit()
+    current_alert.update(text=f"{screen} - CAM {view + 1:02d}", until=now + 10)
+    current_alert["views"][view] = now + 10
+    voice.say(si_voice)
+    if kind in ("intruder", "climbing") and NIGHT.get("siren", True):
+        siren.trigger()
+    if tg:
+        tg.send(f"{si_text}\n📷 CAM {view + 1:02d}  •  {t:%Y-%m-%d %H:%M:%S}",
+                cv2.imencode(".jpg", frame)[1].tobytes())
+
+def window_closed():
+    if HEADLESS:
+        return False
+    try:
+        return cv2.getWindowProperty(hud.WIN, cv2.WND_PROP_VISIBLE) < 1
+    except cv2.error:
+        return True
+
+# ---------- main ----------
+def main():
+    global tg
+    readers, modes = [], []
+    for n, cam in enumerate(cfg["cameras"], 1):
+        splash.boot(f"SCANNING CAMERA {n}  >>  {cam['ip']}", "..")
+        with contextlib.redirect_stdout(io.StringIO()):
+            url = cam.get("url") or (find_streams(cam) or [None])[0]
+        if not url:
+            splash.boot(f"CAMERA {n} ({cam['ip']}) NO STREAM - CHECK config.json", "FAIL")
+            continue
+        splash.boot(f"CAMERA {n} LOCKED  >>  {cam['ip']}  [DUAL LENS]")
+        r = Reader(url); r.start()
+        readers.append(r); modes.append(cam.get("split", "auto"))
+
+    splash.boot("ESTABLISHING VIDEO LINK ...", "..")
+    t0 = time.time()
+    while any(r.frame is None for r in readers) and time.time() - t0 < 20:
+        splash.frame(); time.sleep(0.05)
+    keep = [i for i, r in enumerate(readers) if r.frame is not None]
+    readers = [readers[i] for i in keep]; modes = [modes[i] for i in keep]
+    if not readers:
+        splash.boot("NO VIDEO. CHECK config.json  (closing in 10s)", "FAIL")
+        splash.animate(10); return
+    splash.boot(f"VIDEO LINK UP  >>  {len(readers)} CAMERAS")
+
+    # PTZ auto-tracking (one entry per moving lens)
+    pcfgs = cfg.get("ptz", [])
+    pcfgs = [pcfgs] if isinstance(pcfgs, dict) else pcfgs
+    trackers = {}
+    for pc in pcfgs:
+        if not pc.get("enabled", True):
+            continue
+        cam = cfg["cameras"][pc.get("camera", 1) - 1]
+        tile = pc.get("tile", 2) - 1
+        trackers[tile] = AutoTracker(
+            PTZ(cam["ip"], cam["user"], cam["password"], pc.get("port", 2020),
+                cfg.get("tapo_cloud_password", ""), pc.get("method", "auto")),
+            pc.get("speed", 0.5), pc.get("invert", False), pc.get("invert_y", False),
+            pc.get("return_after", 2.0))
+        splash.boot(f"PTZ AUTO-TRACKING  >>  {cam['ip']}  ON CAM {tile + 1:02d}")
+
+    behavior = Behavior(cfg.get("loiter_seconds", 300), cfg.get("fence_lines", []), skip_views=trackers.keys())
+    fence_at = {f["tile"] - 1: f["y"] for f in cfg.get("fence_lines", [])}
+    vviews = cfg.get("vehicle_views", "all")
+    splash.boot("BEHAVIOUR AI  >>  LOITERING / FALL / FIGHT / CLIMB" + ("" if USE_POSE else "  (NO POSE)"))
+    splash.boot("NIGHT GUARD  >>  " + ("SIREN READY" if siren.ok else "NO SIREN (set tapo_cloud_password)"),
+                "OK" if siren.ok else "--")
+    splash.boot("SINHALA VOICE  >>  " + ("READY" if voice.ok else "OFF (needs edge-tts + a speaker)"),
+                "OK" if voice.ok else "--")
+
+    # shared state for phone + Telegram
+    STATE = {"people_in": 0, "people_out": 0, "veh_in": 0, "veh_out": 0, "inside": 0, "persons": 0,
+             "vehicles": 0, "last_plate": None, "motion": [], "events": [], "alerts_today": 0, "alert": None}
+    last_frame = {"img": None}
+
+    def tg_handler(text):
+        cmd, _, arg = text.partition(" ")
+        cmd = cmd.lower().split("@")[0]
+        if cmd in ("/snap", "/photo"):
+            img = last_frame["img"]
+            return ("📷 BLACKEYE live", cv2.imencode(".jpg", img)[1].tobytes()) if img is not None else ("No video", None)
+        if cmd in ("/today", "/report"):
+            return AL.today_report(DB_PATH), None
+        if cmd == "/inside":
+            return AL.inside_list(DB_PATH), None
+        if cmd == "/plate" and arg:
+            return AL.plate_history(DB_PATH, arg.strip()), None
+        if cmd == "/status":
+            d = STATE
+            return (f"🟢 BLACKEYE ONLINE\n👥 දැන් පේන මිනිසුන්: {d['persons']}\n🚗 දැන් පේන වාහන: {d['vehicles']}\n"
+                    f"🅿️ ඇතුළේ වාහන: {d['inside']}\n🔢 අන්තිම plate: {d['last_plate'] or '--'}\n"
+                    f"🌙 Night guard: {'ARMED' if is_night() else 'standby'}"), None
+        return ("🛡️ BLACKEYE commands:\n/status - දැන් තත්ත්වය\n/snap - live photo\n/today - අද වාර්තාව\n"
+                "/inside - ඇතුළේ ඇති වාහන\n/plate CAB-1234 - වාහනයක history"), None
+
+    if TCFG.get("token"):
+        tg = AL.Telegram(TCFG["token"], TCFG.get("chat_ids", []), tg_handler)
+        splash.boot("TELEGRAM BOT ONLINE")
+        tg.send("🛡️ BLACKEYE ONLINE — system started.")
+
+    web, qrs, qr_idx = None, [], -1
+    if cfg.get("web", True):
+        try:
+            web = Web(HERE, cfg.get("web_port", 8080), lambda: STATE)
+            qrs = [(label, url, hud.make_qr(url)) for label, url in web.urls]
+            if HEADLESS:                          # no screen: show links + QR in the terminal/log
+                for label, url, qr in qrs:
+                    splash.boot(f"PHONE / BROWSER LINK ({label}):  {url}")
+                    cv2.imwrite(os.path.join(HERE, f"phone_qr_{label.split()[0].lower()}.png"),
+                                cv2.copyMakeBorder(qr, 30, 30, 30, 30, cv2.BORDER_CONSTANT, value=hud.GREEN))
+                    if sys.stdout.isatty():
+                        hud.print_qr(url)
+            else:
+                splash.boot("MOBILE UPLINK READY  >>  PRESS [M] FOR QR" + ("  (+TAILSCALE)" if len(qrs) > 1 else ""))
+        except OSError:
+            splash.boot(f"MOBILE UPLINK FAILED (port {cfg.get('web_port', 8080)} busy)", "FAIL")
+
+    splash.boot("ALL SYSTEMS ONLINE.  BLACKEYE IS WATCHING.")
+    splash.animate(1.5)
+
+    model_name = cfg.get("model", "yolo11n.pt")
+    pose_name = cfg.get("pose_model", "yolo11n-pose.pt")
+    det_models, pose_models = {}, {}
+    det_classes = list(VEHICLES) + ([] if USE_POSE else [PERSON])
+    last_y, counted = {}, set()
+    threading.Thread(target=ocr_worker, daemon=True).start()
+    plate_event, plate_saved, pending = {}, {}, {}
+    frame_no, fps, t_last = 0, 0.0, time.time()
+    s, events, n_alerts = stats()
+    last_plate, summary_sent = None, None
+    blank = np.zeros((hud.TH, hud.TW, 3), np.uint8)
+
+    def announce(key, name, direction, plate, crop):
+        if VCFG.get("announce_vehicles", True):
+            word = "ඇතුළු වුණා" if direction == "IN" else "පිටව ගියා"
+            voice.say(f"{AL.spell_plate(plate)} වාහනය {word}" if plate else f"වාහනයක් {word}")
+        if tg and TCFG.get("vehicle_events", True):
+            tg.send(f"{'🟢 ඇතුළට' if direction == 'IN' else '🔴 පිටතට'}  {name.upper()}  {plate or '(plate කියවිය නොහැක)'}",
+                    cv2.imencode(".jpg", crop)[1].tobytes() if crop.size else None)
+
+    if HEADLESS:
+        splash.boot("RUNNING HEADLESS  >>  view on phone/browser, stop with: sudo systemctl stop blackeye")
+    while RUNNING:
+        frame_no += 1
+        now = time.time()
+        night = is_night()
+        tiles = []
+        for r, m in zip(readers, modes):
+            tiles += split(r.frame.copy(), m)
+
+        ocr_done = False
+        views, live_p, live_v, motion_views = [], 0, 0, []
+        for i, tile in enumerate(tiles):
+            h, w = tile.shape[:2]
+            ly = int(LINE * h)
+            sx, sy = hud.TW / w, hud.TH / h
+            dets, persons = [], []
+
+            # --- people (pose model gives skeleton keypoints) ---
+            if USE_POSE:
+                if i not in pose_models:
+                    pose_models[i] = load_model(pose_name)
+                pr = pose_models[i].track(tile, persist=True, conf=0.4, imgsz=INFER, verbose=False)[0]
+                if pr.boxes.id is not None:
+                    kps = pr.keypoints.data.cpu().numpy() if pr.keypoints is not None else [None] * len(pr.boxes)
+                    for (x1, y1, x2, y2), tid, cf, kp in zip(pr.boxes.xyxy.int().tolist(), pr.boxes.id.int().tolist(),
+                                                             pr.boxes.conf.tolist(), kps):
+                        persons.append((tid, (max(0, x1), max(0, y1), x2, y2), cf, kp))
+            # --- vehicles (and people when pose is off) ---
+            vehicles = []
+            if vviews == "all" or (i + 1) in vviews or not USE_POSE:
+                if i not in det_models:
+                    det_models[i] = load_model(model_name)
+                dr = det_models[i].track(tile, persist=True, classes=det_classes, conf=0.4, imgsz=INFER, verbose=False)[0]
+                if dr.boxes.id is not None:
+                    for (x1, y1, x2, y2), tid, cls, cf in zip(dr.boxes.xyxy.int().tolist(), dr.boxes.id.int().tolist(),
+                                                              dr.boxes.cls.int().tolist(), dr.boxes.conf.tolist()):
+                        box = (max(0, x1), max(0, y1), x2, y2)
+                        if cls == PERSON:
+                            persons.append((tid, box, cf, None))
+                        elif vviews == "all" or (i + 1) in vviews:
+                            vehicles.append((tid, box, cls, cf))
+
+            # --- behaviour AI ---
+            tags, b_alerts = behavior.update(i, [(t, b, k) for t, b, _, k in persons], w, h)
+            for kind, tid, _ in b_alerts:
+                raise_alert(kind, i, tile)
+            nv = NIGHT.get("views")
+            if night and persons and (nv is None or (i + 1) in nv):
+                raise_alert("intruder", i, tile, cooldown=120)
+
+            # --- gate crossing (people + vehicles) ---
+            def gate_check(key, box, name, is_vehicle):
+                x1, y1, x2, y2 = box
+                cy = (y1 + y2) // 2
+                prev = last_y.get(key); last_y[key] = cy
+                if prev is not None and key not in counted and (prev < ly) != (cy < ly):
+                    direction = "IN" if ("down" if cy > prev else "up") == IN_DIR else "OUT"
+                    counted.add(key)
+                    crop = tile[y1:y2, x1:x2]
+                    eid = log_event(name, direction, crop)
+                    if is_vehicle:
+                        plate_event[key] = eid
+                        pending[key] = (now, name, direction, crop.copy())
+                    return True
+                return False
+
+            for tid, box, cf, kp in persons:
+                key = (i, "p", tid)
+                if i == GATE and gate_check(key, box, "person", False):
+                    s, events, n_alerts = stats()
+                t_list = tags.get(tid, [])
+                kind = "alert" if any(t in ("LOITERING", "FALL", "FIGHT?", "CLIMBING") for t in t_list) else "person"
+                label = " ".join([f"PERSON {cf:.0%}"] + t_list)
+                kps = None if kp is None else [(x * sx, y * sy, c) for x, y, c in kp]
+                dets.append((int(box[0] * sx), int(box[1] * sy), int(box[2] * sx), int(box[3] * sy), label, kind, kps))
+
+            for tid, box, cls, cf in vehicles:
+                name, key = VEHICLES[cls], (i, "v", tid)
+                label = f"{name.upper()} {cf:.0%}"
+                if i == GATE:
+                    if gate_check(key, box, name, True):
+                        s, events, n_alerts = stats()
+                    if not ocr_done and frame_no % 3 == 0 and ocr_q.empty():
+                        ocr_q.put_nowait((key, tile[box[1]:box[3], box[0]:box[2]].copy())); ocr_done = True
+                    if plates[key]:
+                        best = plates[key].most_common(1)[0][0]
+                        label += " " + best; last_plate = best
+                        if key in plate_event and plate_saved.get(key) != best:
+                            db.execute("UPDATE events SET plate=? WHERE id=?", (best, plate_event[key]))
+                            db.commit(); plate_saved[key] = best; s, events, n_alerts = stats()
+                dets.append((int(box[0] * sx), int(box[1] * sy), int(box[2] * sx), int(box[3] * sy), label, name))
+
+            # --- PTZ: follow the biggest person ---
+            tracker = trackers.get(i)
+            if tracker:
+                tracker.update([b for _, b, _, _ in persons], w, h)
+            mboxes = motion_boxes(i, tile) if MOTION_ON and not (tracker and tracker.active) else []
+            if mboxes:
+                motion_views.append(i + 1)
+
+            v = cv2.resize(tile, (hud.TW, hud.TH))
+            p_, v_ = hud.draw_view(v, i + 1, i == GATE, dets, int(ly * sy) if i == GATE else None,
+                                   mboxes, tracker.active if tracker else None,
+                                   int(fence_at[i] * hud.TH) if i in fence_at else None,
+                                   current_alert["views"].get(i, 0) > now)
+            live_p += p_; live_v += v_
+            views.append(v)
+
+        # announce vehicles once the plate is read (or after 5 s without a plate)
+        for key, (t0, name, direction, crop) in list(pending.items()):
+            plate = plates[key].most_common(1)[0][0] if plates[key] else None
+            if plate or now - t0 > 5:
+                announce(key, name, direction, plate, crop)
+                del pending[key]
+
+        while len(views) < 4 or len(views) % 2:
+            views.append(blank.copy())
+        grid = np.vstack([np.hstack(views[k:k + 2]) for k in range(0, len(views), 2)])
+        alert_text = current_alert["text"] if current_alert["until"] > now else None
+        if alert_text:
+            hud.alert_banner(grid, alert_text)
+
+        fps = 0.9 * fps + 0.1 / max(now - t_last, 1e-3); t_last = now
+        if frame_no % 30 == 0:
+            s, events, n_alerts = stats()
+        code = {"LINKED": "OK", "ERROR": "ERR", "CONNECTING": ".."}
+        ptz_status = "  ".join(f"{t + 1:02d}:" + ("TRK" if tr.active and tr.ptz.status == "LINKED"
+                                                  else code[tr.ptz.status])
+                               for t, tr in sorted(trackers.items())) or "OFF"
+        side = hud.panel(grid.shape[0], s, events, fps, len(readers), len(tiles), live_p, live_v,
+                         last_plate, motion_views, ptz_status, web.clients if web else None,
+                         night, n_alerts, alert_text)
+        out = np.hstack([grid, side])
+        last_frame["img"] = out
+
+        STATE.update(people_in=s[0], people_out=s[1], veh_in=s[2], veh_out=s[3], inside=s[4],
+                     persons=live_p, vehicles=live_v, last_plate=last_plate, motion=motion_views,
+                     events=events, alerts_today=n_alerts, alert=alert_text)
+        if web and web.clients > 0 and frame_no % 2 == 0:
+            web.jpg = cv2.imencode(".jpg", cv2.resize(out, (1260, 540)), [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
+
+        # Sinhala daily report on Telegram
+        today = datetime.date.today()
+        if tg and frame_no % 50 == 0 and summary_sent != today and \
+                datetime.datetime.now().strftime("%H:%M") >= TCFG.get("summary_time", "21:00"):
+            tg.send(AL.today_report(DB_PATH)); summary_sent = today
+
+        if HEADLESS:
+            continue
+        if 0 <= qr_idx < len(qrs):
+            label, url, qr = qrs[qr_idx]
+            cv2.imshow(hud.WIN, hud.qr_overlay(out, qr, url, web.clients, label))
+        else:
+            cv2.imshow(hud.WIN, out)
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord("m") and qrs:
+            qr_idx = qr_idx + 1 if qr_idx + 1 < len(qrs) else -1
+        if key == ord("q") or window_closed():
+            break
+    if not HEADLESS:
+        cv2.destroyAllWindows()
+    splash.boot("BLACKEYE STOPPED")
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        splash.boot("BLACKEYE STOPPED (Ctrl+C)")

@@ -1,0 +1,34 @@
+{
+  "cameras": [
+    {"ip": "192.168.1.6", "user": "CAMERA_ACCOUNT_USER", "password": "CAMERA_ACCOUNT_PASSWORD", "split": "auto"},
+    {"ip": "192.168.1.7", "user": "CAMERA_ACCOUNT_USER", "password": "CAMERA_ACCOUNT_PASSWORD", "split": "auto"}
+  ],
+  "gate_tile": 1,
+  "gate_line": 0.6,
+  "in_direction": "down",
+  "model": "yolo11n.pt",
+  "pose": true,
+  "infer_size": 640,
+  "openvino": false,
+  "vehicle_views": "all",
+
+  "motion": true,
+  "motion_sensitivity": 0.004,
+  "ptz": [
+    {"camera": 1, "tile": 2, "speed": 0.5, "invert": false, "return_after": 2.0},
+    {"camera": 2, "tile": 4, "speed": 0.5, "invert": false, "return_after": 2.0}
+  ],
+
+  "loiter_seconds": 300,
+  "fence_lines": [],
+  "night": {"start": "22:00", "end": "06:00", "siren": true, "siren_seconds": 10},
+  "tapo_cloud_password": "",
+
+  "telegram": {"token": "", "chat_ids": [], "vehicle_events": true, "summary_time": "21:00"},
+  "voice": {"enabled": true, "announce_vehicles": true},
+
+  "web": true,
+  "web_port": 8080,
+  "headless": "auto",
+  "gpu": false
+}

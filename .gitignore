@@ -1,0 +1,19 @@
+# --- secrets & private data (NEVER upload) ---
+config.json
+config.backup.json
+web_key.txt
+blackeye.db
+events.csv
+snapshots/
+voices/
+phone_qr_*.png
+cameras.txt
+blackeye_error.txt
+
+# --- big / generated files ---
+venv/
+*.pt
+*_openvino_model/
+__pycache__/
+*.pyc
+runs/

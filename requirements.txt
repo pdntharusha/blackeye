@@ -1,0 +1,10 @@
+ultralytics
+easyocr
+opencv-python
+lap
+requests
+numpy
+edge-tts
+pytapo
+# Intel CPU speed-up (optional, used when "openvino": true)
+openvino
