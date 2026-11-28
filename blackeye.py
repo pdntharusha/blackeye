@@ -46,6 +46,8 @@ from blackeye_test import find_streams, Reader
 from ptz import PTZ, AutoTracker
 from webserver import Web
 from behavior import Behavior
+from plates import PlateReader
+from gate import GateZone
 import alerts as AL
 
 GATE = cfg.get("gate_tile", 1) - 1          # which view is the gate (1-4)
@@ -57,7 +59,13 @@ SNAP = os.path.join(HERE, "snapshots")
 os.makedirs(SNAP, exist_ok=True)
 
 PERSON = 0
-VEHICLES = {2: "car", 3: "motorbike", 5: "bus", 7: "truck"}
+VEHICLES = {2: "car", 3: "motorbike", 5: "bus", 7: "lorry"}      # standard model (COCO)
+# Sri Lankan vehicle model (vans, three-wheelers, pickups...) for the views in "vehicle_model_views"
+VMODEL = cfg.get("vehicle_model", "blackeye_vehicles.pt")
+if VMODEL and not os.path.exists(os.path.join(HERE, VMODEL)):
+    VMODEL = None
+VMODEL_VIEWS = cfg.get("vehicle_model_views", [cfg.get("gate_tile", 1)])
+PLATE_VIEWS = cfg.get("plate_views", [cfg.get("gate_tile", 1)])
 
 # ---------- database ----------
 db = sqlite3.connect(DB_PATH)
@@ -98,20 +106,11 @@ def stats():
 # ---------- number plates (Sri Lanka format) ----------
 ocr = easyocr.Reader(["en"], gpu=cfg.get("gpu", False), verbose=False)
 splash.boot("PLATE READER ARMED")
-PLATE_RE = re.compile(r"([A-Z]{2})?([A-Z]{2,3}|\d{2,3})(\d{4})")
-
-def read_plate(crop):
-    if crop.shape[1] < 100:          # too small to read
-        return None
-    big = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-    gray = cv2.cvtColor(big, cv2.COLOR_BGR2GRAY)
-    texts = ocr.readtext(gray, detail=0, allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
-    for t in texts + ["".join(texts)]:
-        m = PLATE_RE.search(t.replace("-", "").replace(" ", "").upper())
-        if m:
-            prov, mid, num = m.groups()
-            return f"{prov + ' ' if prov else ''}{mid}-{num}"   # e.g. WP CAB-1234
-    return None
+plate_reader = PlateReader(HERE, ocr, cfg.get("plate_model", "auto"))
+splash.boot("PLATE FINDER AI " + ("ARMED" if plate_reader.det else "OFF (pip install huggingface_hub)"),
+            "OK" if plate_reader.det else "--")
+read_plate = plate_reader.read
+recent_plates = collections.deque(maxlen=50)          # (time, plate) from all plate views
 
 # plates are read in a background thread so a slow CPU doesn't freeze the video
 plates = collections.defaultdict(collections.Counter)
@@ -124,6 +123,7 @@ def ocr_worker():
             p = read_plate(crop)
             if p:
                 plates[key][p] += 1
+                recent_plates.append((time.time(), p))
         except Exception:
             pass
 
@@ -259,6 +259,12 @@ def main():
 
     behavior = Behavior(cfg.get("loiter_seconds", 300), cfg.get("fence_lines", []), skip_views=trackers.keys())
     fence_at = {f["tile"] - 1: f["y"] for f in cfg.get("fence_lines", [])}
+    gate_zone = GateZone(cfg["gate_zone"], cfg.get("gate_inside", "left")) if cfg.get("gate_zone") else None
+    vmodels = {}
+    if VMODEL:
+        splash.boot(f"SRI LANKA VEHICLE AI  >>  CAR / VAN / THREE-WHEELER / PICKUP  ON CAM {VMODEL_VIEWS}")
+    if gate_zone:
+        splash.boot("GATE ZONE ARMED  >>  IN / OUT BY ZONE")
     vviews = cfg.get("vehicle_views", "all")
     splash.boot("BEHAVIOUR AI  >>  LOITERING / FALL / FIGHT / CLIMB" + ("" if USE_POSE else "  (NO POSE)"))
     splash.boot("NIGHT GUARD  >>  " + ("SIREN READY" if siren.ok else "NO SIREN (set tapo_cloud_password)"),
@@ -322,7 +328,7 @@ def main():
     det_classes = list(VEHICLES) + ([] if USE_POSE else [PERSON])
     last_y, counted = {}, set()
     threading.Thread(target=ocr_worker, daemon=True).start()
-    plate_event, plate_saved, pending = {}, {}, {}
+    plate_event, plate_saved, pending, last_crop = {}, {}, {}, {}
     frame_no, fps, t_last = 0, 0.0, time.time()
     s, events, n_alerts = stats()
     last_plate, summary_sent = None, None
@@ -331,10 +337,12 @@ def main():
     def announce(key, name, direction, plate, crop):
         if VCFG.get("announce_vehicles", True):
             word = "ඇතුළු වුණා" if direction == "IN" else "පිටව ගියා"
-            voice.say(f"{AL.spell_plate(plate)} වාහනය {word}" if plate else f"වාහනයක් {word}")
+            one, the = AL.VEH_SI.get(name, ("වාහනයක්", "වාහනය"))
+            voice.say(f"{AL.spell_plate(plate)} {the} {word}" if plate else f"{one} {word}")
         if tg and TCFG.get("vehicle_events", True):
-            tg.send(f"{'🟢 ඇතුළට' if direction == 'IN' else '🔴 පිටතට'}  {name.upper()}  {plate or '(plate කියවිය නොහැක)'}",
-                    cv2.imencode(".jpg", crop)[1].tobytes() if crop.size else None)
+            tg.send(f"{'🟢 ඇතුළට' if direction == 'IN' else '🔴 පිටතට'}  {AL.VEH_SI.get(name, (name,))[0]} ({name})  "
+                    f"{plate or '(plate කියවිය නොහැක)'}",
+                    cv2.imencode(".jpg", crop)[1].tobytes() if crop is not None and crop.size else None)
 
     if HEADLESS:
         splash.boot("RUNNING HEADLESS  >>  view on phone/browser, stop with: sudo systemctl stop blackeye")
@@ -366,7 +374,17 @@ def main():
                         persons.append((tid, (max(0, x1), max(0, y1), x2, y2), cf, kp))
             # --- vehicles (and people when pose is off) ---
             vehicles = []
-            if vviews == "all" or (i + 1) in vviews or not USE_POSE:
+            if VMODEL and (i + 1) in VMODEL_VIEWS:
+                if i not in vmodels:
+                    vmodels[i] = load_model(VMODEL)
+                vm = vmodels[i]
+                vcls = [c for c, n in vm.names.items() if n != "person"]
+                vr = vm.track(tile, persist=True, classes=vcls, conf=0.3, imgsz=INFER, verbose=False)[0]
+                if vr.boxes.id is not None:
+                    for (x1, y1, x2, y2), tid, cls, cf in zip(vr.boxes.xyxy.int().tolist(), vr.boxes.id.int().tolist(),
+                                                              vr.boxes.cls.int().tolist(), vr.boxes.conf.tolist()):
+                        vehicles.append((tid, (max(0, x1), max(0, y1), x2, y2), vm.names[cls], cf))
+            if not USE_POSE or ((vviews == "all" or (i + 1) in vviews) and not (VMODEL and (i + 1) in VMODEL_VIEWS)):
                 if i not in det_models:
                     det_models[i] = load_model(model_name)
                 dr = det_models[i].track(tile, persist=True, classes=det_classes, conf=0.4, imgsz=INFER, verbose=False)[0]
@@ -376,8 +394,8 @@ def main():
                         box = (max(0, x1), max(0, y1), x2, y2)
                         if cls == PERSON:
                             persons.append((tid, box, cf, None))
-                        elif vviews == "all" or (i + 1) in vviews:
-                            vehicles.append((tid, box, cls, cf))
+                        elif (vviews == "all" or (i + 1) in vviews) and not (VMODEL and (i + 1) in VMODEL_VIEWS):
+                            vehicles.append((tid, box, VEHICLES[cls], cf))
 
             # --- behaviour AI ---
             tags, b_alerts = behavior.update(i, [(t, b, k) for t, b, _, k in persons], w, h)
@@ -390,12 +408,18 @@ def main():
             # --- gate crossing (people + vehicles) ---
             def gate_check(key, box, name, is_vehicle):
                 x1, y1, x2, y2 = box
-                cy = (y1 + y2) // 2
-                prev = last_y.get(key); last_y[key] = cy
-                if prev is not None and key not in counted and (prev < ly) != (cy < ly):
-                    direction = "IN" if ("down" if cy > prev else "up") == IN_DIR else "OUT"
+                crop = tile[y1:y2, x1:x2]
+                last_crop[key] = (name, is_vehicle, crop.copy() if is_vehicle else None)
+                if gate_zone:
+                    direction = gate_zone.update(key, box, w, h, now)
+                else:
+                    cy = (y1 + y2) // 2
+                    prev = last_y.get(key); last_y[key] = cy
+                    direction = None
+                    if prev is not None and key not in counted and (prev < ly) != (cy < ly):
+                        direction = "IN" if ("down" if cy > prev else "up") == IN_DIR else "OUT"
+                if direction:
                     counted.add(key)
-                    crop = tile[y1:y2, x1:x2]
                     eid = log_event(name, direction, crop)
                     if is_vehicle:
                         plate_event[key] = eid
@@ -413,14 +437,14 @@ def main():
                 kps = None if kp is None else [(x * sx, y * sy, c) for x, y, c in kp]
                 dets.append((int(box[0] * sx), int(box[1] * sy), int(box[2] * sx), int(box[3] * sy), label, kind, kps))
 
-            for tid, box, cls, cf in vehicles:
-                name, key = VEHICLES[cls], (i, "v", tid)
+            for tid, box, name, cf in vehicles:
+                key = (i, "v", tid)
                 label = f"{name.upper()} {cf:.0%}"
+                if i == GATE and gate_check(key, box, name, True):
+                    s, events, n_alerts = stats()
+                if (i + 1) in PLATE_VIEWS and not ocr_done and frame_no % 3 == 0 and ocr_q.empty():
+                    ocr_q.put_nowait((key, tile[box[1]:box[3], box[0]:box[2]].copy())); ocr_done = True
                 if i == GATE:
-                    if gate_check(key, box, name, True):
-                        s, events, n_alerts = stats()
-                    if not ocr_done and frame_no % 3 == 0 and ocr_q.empty():
-                        ocr_q.put_nowait((key, tile[box[1]:box[3], box[0]:box[2]].copy())); ocr_done = True
                     if plates[key]:
                         best = plates[key].most_common(1)[0][0]
                         label += " " + best; last_plate = best
@@ -438,17 +462,40 @@ def main():
                 motion_views.append(i + 1)
 
             v = cv2.resize(tile, (hud.TW, hud.TH))
-            p_, v_ = hud.draw_view(v, i + 1, i == GATE, dets, int(ly * sy) if i == GATE else None,
+            gpoly = gate_zone.poly(hud.TW, hud.TH) if (gate_zone and i == GATE) else None
+            p_, v_ = hud.draw_view(v, i + 1, i == GATE, dets, int(ly * sy) if (i == GATE and not gate_zone) else None,
                                    mboxes, tracker.active if tracker else None,
                                    int(fence_at[i] * hud.TH) if i in fence_at else None,
-                                   current_alert["views"].get(i, 0) > now)
+                                   current_alert["views"].get(i, 0) > now, gpoly, cfg.get("gate_inside", "left"))
             live_p += p_; live_v += v_
             views.append(v)
 
         # announce vehicles once the plate is read (or after 5 s without a plate)
+        if gate_zone:
+            for key in gate_zone.lost(now):                  # left through the gate and vanished
+                name, is_vehicle, crop = last_crop.get(key, ("person", False, None))
+                eid = log_event(name, "OUT", crop if crop is not None else np.zeros((1, 1, 3), np.uint8))
+                if is_vehicle:
+                    plate_event[key] = eid
+                    pending[key] = (now, name, "OUT", crop)
+                s, events, n_alerts = stats()
+        if frame_no % 100 == 0:                              # forget old crops
+            if gate_zone:
+                for k in [k for k in last_crop if k not in gate_zone.tracks]:
+                    del last_crop[k]
+            elif len(last_crop) > 300:
+                last_crop.clear()
         for key, (t0, name, direction, crop) in list(pending.items()):
             plate = plates[key].most_common(1)[0][0] if plates[key] else None
-            if plate or now - t0 > 5:
+            if plate is None:                                 # seen by another plate camera (e.g. zoom lens)?
+                near = collections.Counter(p for t, p in recent_plates if abs(t - t0) < 8)
+                plate = near.most_common(1)[0][0] if near else None
+                if plate and now - t0 > 3 and key in plate_event:
+                    db.execute("UPDATE events SET plate=? WHERE id=?", (plate, plate_event[key])); db.commit()
+                    s, events, n_alerts = stats()
+                elif now - t0 <= 3:
+                    plate = None                              # wait a bit for the best reading
+            if plate or now - t0 > 8:
                 announce(key, name, direction, plate, crop)
                 del pending[key]
 

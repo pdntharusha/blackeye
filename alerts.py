@@ -133,6 +133,13 @@ class Telegram:
 
 
 # ---------------- Sinhala reports ----------------
+VEH_SI = {  # name: (a ..., the ...)
+    "car": ("කාර් එකක්", "කාර් එක"), "van": ("වෑන් එකක්", "වෑන් එක"),
+    "three-wheeler": ("ත්‍රීවීල් එකක්", "ත්‍රීවීල් එක"), "motorbike": ("යතුරුපැදියක්", "යතුරුපැදිය"),
+    "bus": ("බස් එකක්", "බස් එක"), "lorry": ("ලොරියක්", "ලොරිය"), "pickup": ("පිකප් එකක්", "පිකප් එක"),
+}
+VEH_SHORT = {"car": "කාර්", "van": "වෑන්", "three-wheeler": "ත්‍රීවීල්", "motorbike": "බයික්",
+             "bus": "බස්", "lorry": "ලොරි", "pickup": "පිකප්"}
 ALERT_SI = {"intruder": "රාත්‍රී ආගන්තුකයන්", "loitering": "රැඳී සිටීම්", "fall": "වැටීම්",
             "fight": "ගැටුම්", "climbing": "තාප්ප නැගීම්"}
 
@@ -154,6 +161,10 @@ def today_report(db_path, day=None):
              f"👥 මිනිසුන්:  ඇතුළට {n(P, 'IN')}  |  පිටතට {n(P, 'OUT')}",
              f"🚗 වාහන:  ඇතුළට {n(V, 'IN')}  |  පිටතට {n(V, 'OUT')}",
              f"🅿️ තවමත් ඇතුළේ ඇති වාහන: {len(inside)}"]
+    types = db.execute("SELECT kind, COUNT(*) FROM events WHERE kind!='person' AND direction='IN' AND time LIKE ? "
+                       "GROUP BY kind ORDER BY 2 DESC", (day + "%",)).fetchall()
+    if types:
+        lines.insert(4, "   " + ", ".join(f"{VEH_SHORT.get(k, k)} {c}" for k, c in types))
     lines += [f"   • {p}  ({t[11:16]} සිට)" for p, t in inside[:15]]
     if peak:
         h = int(peak[0])

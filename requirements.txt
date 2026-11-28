@@ -8,3 +8,4 @@ edge-tts
 pytapo
 # Intel CPU speed-up (optional, used when "openvino": true)
 openvino
+huggingface_hub

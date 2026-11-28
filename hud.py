@@ -88,7 +88,11 @@ class Splash:
 SKELETON = [(5, 6), (5, 7), (7, 9), (6, 8), (8, 10), (5, 11), (6, 12), (11, 12),
             (11, 13), (13, 15), (12, 14), (14, 16), (0, 5), (0, 6)]
 
-def draw_view(view, idx, is_gate, dets, line_y=None, motion=(), tracking=None, fence_y=None, alert=False):
+VEH_COLORS = {"car": CYAN, "van": (255, 160, 0), "three-wheeler": (255, 0, 255), "motorbike": (0, 255, 255),
+              "bus": (0, 140, 255), "lorry": (80, 80, 255), "pickup": (255, 255, 160)}
+
+def draw_view(view, idx, is_gate, dets, line_y=None, motion=(), tracking=None, fence_y=None, alert=False,
+              gate_poly=None, gate_inside="left"):
     """view: 640x360 frame. dets: list of (x1,y1,x2,y2,label,kind) already scaled to 640x360.
     motion: list of (x1,y1,x2,y2) motion areas. tracking: None / False (PTZ idle) / True (following)."""
     for x1, y1, x2, y2 in motion:
@@ -101,6 +105,14 @@ def draw_view(view, idx, is_gate, dets, line_y=None, motion=(), tracking=None, f
         cv2.putText(view, txt, (14, 58), F, 0.55, c, 2, AA)
         if tracking:
             cv2.drawMarker(view, (TW // 2, TH // 2), RED, cv2.MARKER_CROSS, 30, 1)
+    if gate_poly is not None:                                # gate zone (area) instead of a line
+        ov = view.copy()
+        cv2.fillPoly(ov, [gate_poly], AMBER)
+        cv2.addWeighted(ov, 0.15, view, 0.85, 0, view)
+        cv2.polylines(view, [gate_poly], True, AMBER, 2, AA)
+        x, y = gate_poly[:, 0].min(), gate_poly[:, 1].min()
+        arrow = {"left": "<- IN", "right": "IN ->", "up": "IN ^", "down": "IN v"}.get(gate_inside, "IN")
+        cv2.putText(view, f"GATE ZONE  {arrow}", (int(x), max(14, int(y) - 8)), F, 0.5, AMBER, 2, AA)
     if is_gate and line_y is not None:
         cv2.line(view, (0, line_y), (TW, line_y), RED, 2)
         cv2.putText(view, "GATE LINE", (TW - 110, line_y - 6), F, 0.45, RED, 1, AA)
@@ -108,7 +120,7 @@ def draw_view(view, idx, is_gate, dets, line_y=None, motion=(), tracking=None, f
     for d in dets:
         x1, y1, x2, y2, label, kind = d[:6]
         kp = d[6] if len(d) > 6 else None                     # pose keypoints (scaled) or None
-        c = RED if kind == "alert" else GREEN if kind == "person" else CYAN
+        c = RED if kind == "alert" else GREEN if kind == "person" else VEH_COLORS.get(kind, CYAN)
         persons += kind in ("person", "alert"); vehicles += kind not in ("person", "alert")
         if kp is not None:                                    # hacker skeleton
             for a, b in SKELETON:

@@ -12,8 +12,8 @@ a Telegram bot, phone viewing by QR code, and a 24/7 Ubuntu server mode.
 | Area | What it does |
 |---|---|
 | Cameras | Finds RTSP streams automatically, splits each dual-lens feed into 2 views |
-| Detection | People (with pose skeleton) and cars / motorbikes / buses / trucks on every view |
-| Gate | Counts IN / OUT, reads Sri Lankan number plates, saves snapshots, tracks which vehicles are still inside |
+| Detection | People (with pose skeleton) and Sri Lankan vehicles: car, van, three-wheeler, pickup, motorbike, bus, lorry |
+| Gate | Gate **zone** (area) for IN / OUT, plate-finder AI + Sri Lankan plate rules, snapshots, vehicles still inside |
 | Behaviour AI | Loitering, falls, fights, fence/wall climbing, motion detection |
 | Night guard | Intruder at night → camera siren + voice warning + Telegram photo |
 | PTZ | Moving lenses follow people and return to their start position 2 s after losing them |
@@ -29,6 +29,9 @@ a Telegram bot, phone viewing by QR code, and a 24/7 Ubuntu server mode.
 | `blackeye.py` | Main program |
 | `hud.py` | Hacker-style screen: boot splash, camera HUD, analysis panel, QR |
 | `behavior.py` | Loitering / fall / fight / climbing rules |
+| `gate.py` | Gate zone IN / OUT logic |
+| `plates.py` | Plate finder + OCR + Sri Lankan plate rules |
+| `blackeye_vehicles.pt` | Vehicle AI with van / three-wheeler / pickup classes (YOLOE, text-prompted) |
 | `ptz.py` | Camera pan/tilt control (ONVIF, Tapo fallback) and auto-tracking |
 | `alerts.py` | Sinhala voice, camera siren, Telegram bot, Sinhala reports |
 | `webserver.py` | Phone / browser live view |
@@ -63,6 +66,10 @@ python report.py                 # today's summary, vehicles inside, last events
 python report.py CAB-1234        # history of one vehicle
 python report.py csv             # export to events.csv
 ```
+
+## Credits
+
+Ultralytics YOLO11 / YOLOE (AGPL-3.0), EasyOCR, plate detector by MorseTechLab (AGPL-3.0, trained on Roboflow data).
 
 ## Privacy
 

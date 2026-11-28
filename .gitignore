@@ -13,6 +13,7 @@ blackeye_error.txt
 # --- big / generated files ---
 venv/
 *.pt
+!blackeye_vehicles.pt
 *_openvino_model/
 __pycache__/
 *.pyc

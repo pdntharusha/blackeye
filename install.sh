@@ -54,7 +54,7 @@ $PIP install -q --upgrade pip wheel
 step "Installing AI engine (CPU version, ~800 MB download - be patient)..."
 $PIP install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
 step "Installing BLACKEYE packages..."
-$PIP install -q ultralytics easyocr edge-tts pytapo lap openvino requests numpy
+$PIP install -q ultralytics easyocr edge-tts pytapo lap openvino requests numpy huggingface_hub
 # server has no screen -> use the headless OpenCV
 $PIP uninstall -y -q opencv-python opencv-contrib-python >/dev/null 2>&1 || true
 $PIP install -q --force-reinstall --no-deps opencv-python-headless
@@ -81,13 +81,19 @@ import json, os, warnings; warnings.filterwarnings("ignore")
 from ultralytics import YOLO
 c = json.load(open("config.json"))
 size = c.get("infer_size", 416)
-for name in [c.get("model", "yolo11n.pt")] + ([c.get("pose_model", "yolo11n-pose.pt")] if c.get("pose", True) else []):
+names = [c.get("model", "yolo11n.pt")] + ([c.get("pose_model", "yolo11n-pose.pt")] if c.get("pose", True) else [])
+vm = c.get("vehicle_model", "blackeye_vehicles.pt")
+if vm and os.path.exists(vm):
+    names.append(vm)                 # Sri Lankan vehicle model (van / three-wheeler / pickup)
+for name in names:
     target = f"{os.path.splitext(name)[0]}_{size}_openvino_model"
     if c.get("openvino", True) and not os.path.isdir(target):
         os.rename(YOLO(name).export(format="openvino", imgsz=size), target)
     print("   model ready:", name)
 import easyocr; easyocr.Reader(["en"], gpu=False, verbose=False)
-print("   plate reader ready")
+from plates import PlateReader
+pr = PlateReader(".", None, c.get("plate_model", "auto"))
+print("   plate reader ready", "(+ plate finder AI)" if pr.det else "(plate finder AI not downloaded)")
 EOF
 ok "AI models ready"
 
