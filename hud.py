@@ -100,10 +100,12 @@ def draw_view(view, idx, is_gate, dets, line_y=None, motion=(), tracking=None, f
     if motion:
         cv2.rectangle(view, (TW - 310, 8), (TW - 95, 34), (0, 0, 160), -1)
         cv2.putText(view, "MOTION DETECTED", (TW - 300, 28), F, 0.6, (255, 255, 255), 2, AA)
-    if tracking is not None:
-        txt, c = ("[ PTZ TRACKING ]", RED) if tracking else ("[ PTZ AUTO ]", GREEN)
-        cv2.putText(view, txt, (14, 58), F, 0.55, c, 2, AA)
-        if tracking:
+    if tracking is not None:                                 # PTZ state: AUTO / TRACKING / MANUAL / OFF
+        if isinstance(tracking, bool):
+            tracking = "TRACKING" if tracking else "AUTO"
+        c = {"TRACKING": RED, "MANUAL": CYAN, "AUTO": GREEN}.get(tracking, AMBER)
+        cv2.putText(view, f"[ PTZ {tracking} ]", (14, 58), F, 0.55, c, 2, AA)
+        if tracking == "TRACKING":
             cv2.drawMarker(view, (TW // 2, TH // 2), RED, cv2.MARKER_CROSS, 30, 1)
     if gate_poly is not None:                                # gate zone (area) instead of a line
         state, pct = gate_status or ("", 0)

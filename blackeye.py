@@ -262,6 +262,41 @@ def main():
             pc.get("speed", 0.5), pc.get("invert", False), pc.get("invert_y", False),
             pc.get("return_after", 2.0))
         splash.boot(f"PTZ AUTO-TRACKING  >>  {cam['ip']}  ON CAM {tile + 1:02d}")
+    # switch OFF the camera's own (weaker) tracking so it doesn't fight BLACKEYE
+    if trackers and cfg.get("disable_camera_tracking", True):
+        if cfg.get("tapo_cloud_password"):
+            for tr in trackers.values():
+                threading.Thread(target=tr.ptz.set_builtin_tracking, args=(False,), daemon=True).start()
+            splash.boot("CAMERA BUILT-IN TRACKING  >>  OFF (BLACKEYE IN CONTROL)")
+        else:
+            splash.boot("CAMERA BUILT-IN TRACKING  >>  turn it OFF in the Tapo app (or set tapo_cloud_password)", "--")
+
+    def ptz_control(cam, cmd):
+        """Manual camera control from the phone page / Telegram."""
+        tr = trackers.get(int(cam) - 1)
+        if not tr:
+            return {"ok": False, "error": "no PTZ on that camera"}
+        moves = {"left": (-1, 0), "right": (1, 0), "up": (0, 1), "down": (0, -1)}
+        if cmd in moves:
+            tr.manual(*moves[cmd])
+        elif cmd == "stop":
+            tr.manual_stop()
+        elif cmd == "home":
+            tr.go_home()
+        elif cmd == "auto_on":
+            tr.enabled = True
+        elif cmd == "auto_off":
+            tr.enabled = False; tr.ptz.stop()
+        return {"ok": True, "auto": tr.enabled}
+
+    def ptz_state(t, tr):
+        if tr.ptz.status != "LINKED":
+            return tr.ptz.status
+        if time.time() < tr.manual_until:
+            return "MANUAL"
+        if not tr.enabled:
+            return "OFF"
+        return "TRACKING" if tr.active else "AUTO"
 
     behavior = Behavior(cfg.get("loiter_seconds", 300), cfg.get("fence_lines", []), skip_views=trackers.keys())
     fence_at = {f["tile"] - 1: f["y"] for f in cfg.get("fence_lines", [])}
@@ -294,6 +329,17 @@ def main():
     def tg_handler(text):
         cmd, _, arg = text.partition(" ")
         cmd = cmd.lower().split("@")[0]
+        if cmd == "/track":
+            if not trackers:
+                return "No PTZ cameras configured.", None
+            on = arg.strip().lower() not in ("off", "0", "stop")
+            for t in trackers:
+                ptz_control(t + 1, "auto_on" if on else "auto_off")
+            return f"🎯 Auto-tracking {'ON' if on else 'OFF'}", None
+        if cmd == "/home":
+            for t in trackers:
+                ptz_control(t + 1, "home")
+            return "🏠 Cameras going back to start position", None
         if cmd == "/gateclosed":
             if not gate_state:
                 return "Gate sensor is off (add gate_zone to config.json).", None
@@ -320,7 +366,8 @@ def main():
                     f"🌙 Night guard: {'ARMED' if is_night() else 'standby'}"), None
         return ("🛡️ BLACKEYE commands:\n/status - දැන් තත්ත්වය\n/snap - live photo\n/today - අද වාර්තාව\n"
                 "/inside - ඇතුළේ ඇති වාහන\n/plate CAB-1234 - වාහනයක history\n"
-                "/gate - ගේට්ටුවේ තත්ත්වය\n/gateclosed - ගේට්ටුව වසා ඇති විදිහ set කරන්න"), None
+                "/gate - ගේට්ටුවේ තත්ත්වය\n/gateclosed - ගේට්ටුව වසා ඇති විදිහ set කරන්න\n"
+                "/track on|off - auto tracking\n/home - cameras ආපසු start position එකට"), None
 
     if TCFG.get("token"):
         tg = AL.Telegram(TCFG["token"], TCFG.get("chat_ids", []), tg_handler)
@@ -330,7 +377,7 @@ def main():
     web, qrs, qr_idx = None, [], -1
     if cfg.get("web", True):
         try:
-            web = Web(HERE, cfg.get("web_port", 8080), lambda: STATE)
+            web = Web(HERE, cfg.get("web_port", 8080), lambda: STATE, ptz_control)
             qrs = [(label, url, hud.make_qr(url)) for label, url in web.urls]
             if HEADLESS:                          # no screen: show links + QR in the terminal/log
                 for label, url, qr in qrs:
@@ -507,7 +554,7 @@ def main():
             # --- PTZ: follow the biggest person ---
             tracker = trackers.get(i)
             if tracker:
-                tracker.update([b for _, b, _, _ in persons], w, h)
+                tracker.update([(t, b) for t, b, _, _ in persons], w, h)
             mboxes = motion_boxes(i, tile) if MOTION_ON and not (tracker and tracker.active) else []
             if mboxes:
                 motion_views.append(i + 1)
@@ -515,7 +562,7 @@ def main():
             v = cv2.resize(tile, (hud.TW, hud.TH))
             gpoly = gate_zone.poly(hud.TW, hud.TH) if (gate_zone and i == GATE) else None
             p_, v_ = hud.draw_view(v, i + 1, i == GATE, dets, int(ly * sy) if (i == GATE and not gate_zone) else None,
-                                   mboxes, tracker.active if tracker else None,
+                                   mboxes, ptz_state(i, tracker) if tracker else None,
                                    int(fence_at[i] * hud.TH) if i in fence_at else None,
                                    current_alert["views"].get(i, 0) > now, gpoly, cfg.get("gate_inside", "left"),
                                    (gate_state.state, gate_state.pct) if (gate_state and i == GATE) else None)
@@ -561,9 +608,8 @@ def main():
         fps = 0.9 * fps + 0.1 / max(now - t_last, 1e-3); t_last = now
         if frame_no % 30 == 0:
             s, events, n_alerts = stats()
-        code = {"LINKED": "OK", "ERROR": "ERR", "CONNECTING": ".."}
-        ptz_status = "  ".join(f"{t + 1:02d}:" + ("TRK" if tr.active and tr.ptz.status == "LINKED"
-                                                  else code[tr.ptz.status])
+        code = {"AUTO": "OK", "TRACKING": "TRK", "MANUAL": "MAN", "OFF": "OFF", "ERROR": "ERR", "CONNECTING": ".."}
+        ptz_status = "  ".join(f"{t + 1:02d}:" + code.get(ptz_state(t, tr), "?")
                                for t, tr in sorted(trackers.items())) or "OFF"
         side = hud.panel(grid.shape[0], s, events, fps, len(readers), len(tiles), live_p, live_v,
                          last_plate, motion_views, ptz_status, web.clients if web else None,
@@ -572,6 +618,7 @@ def main():
         out = np.hstack([grid, side])
         last_frame["img"] = out
 
+        STATE["ptz"] = [{"cam": t + 1, "auto": tr.enabled, "state": ptz_state(t, tr)} for t, tr in sorted(trackers.items())]
         STATE.update(people_in=s[0], people_out=s[1], veh_in=s[2], veh_out=s[3], inside=s[4],
                      persons=live_p, vehicles=live_v, last_plate=last_plate, motion=motion_views,
                      events=events, alerts_today=n_alerts, alert=alert_text,
@@ -601,6 +648,10 @@ def main():
             break
     if not HEADLESS:
         cv2.destroyAllWindows()
+    for tr in trackers.values():                     # hand tracking back to the camera when BLACKEYE stops
+        tr.ptz.stop()
+        if cfg.get("restore_camera_tracking_on_exit", True) and cfg.get("disable_camera_tracking", True):
+            tr.ptz.set_builtin_tracking(True)
     splash.boot("BLACKEYE STOPPED")
 
 if __name__ == "__main__":

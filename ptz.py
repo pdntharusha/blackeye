@@ -35,6 +35,7 @@ class PTZ:
         self.method, self.mode = method, None
         self.status, self.cmd, self.sent = "CONNECTING", None, None
         self.home_pos = None
+        self.tapo = None
         threading.Thread(target=self._run, daemon=True).start()
 
     # ---------- ONVIF ----------
@@ -130,8 +131,22 @@ class PTZ:
                     pass
             time.sleep(0.15)
 
+    def set_builtin_tracking(self, enabled):
+        """Turn the camera's own (weaker) auto-tracking on/off so it doesn't fight BLACKEYE.
+        Needs the Tapo cloud password (pip install pytapo). Returns True if it worked."""
+        if not self.cloud:
+            return False
+        try:
+            if getattr(self, "tapo", None) is None:
+                from pytapo import Tapo
+                self.tapo = Tapo(self.ip, "admin", self.cloud, printWarnInformation=False)
+            self.tapo.setAutoTrackTarget(enabled)
+            return True
+        except Exception:
+            return False
+
     def move(self, x, y):
-        self.cmd = ("move", round(x, 1), round(y, 1))
+        self.cmd = ("move", round(x, 2), round(y, 2))
 
     def stop(self):
         self.cmd = ("stop",)
@@ -141,29 +156,121 @@ class PTZ:
 
 
 class AutoTracker:
-    """Follows the biggest person. Lost for `return_after` seconds -> camera goes back to start."""
-    def __init__(self, ptz, speed=0.5, invert=False, invert_y=False, return_after=2.0):
-        self.ptz, self.speed = ptz, speed
+    """
+    Smarter person tracking than the camera's built-in one:
+    - LOCKS on one person (doesn't jump between people), re-finds them if the tracker ID changes
+    - aims at the upper body, not the box centre
+    - PD control: speed grows with distance from centre and brakes early (less overshoot with video delay)
+    - dead-zone with hysteresis (no jitter when the person is near the centre)
+    - if the person runs out of the picture it keeps turning that way briefly to find them
+    - lost for `return_after` seconds -> back to the start position
+    - manual control (phone / Telegram) pauses auto-tracking for a few seconds
+    """
+    def __init__(self, ptz, speed=0.5, invert=False, invert_y=False, return_after=2.0,
+                 kp=0.9, kd=0.25, search_time=1.2, min_speed=0.12):
+        self.ptz, self.max_speed = ptz, speed
         self.ix, self.iy = (-1 if invert else 1), (-1 if invert_y else 1)
-        self.return_after = return_after
-        self.active, self.last_seen, self.moved = False, 0, False
+        self.return_after, self.kp, self.kd = return_after, kp, kd
+        self.search_time, self.min_speed = search_time, min_speed
+        self.enabled = True
+        self.active = self.moved = self.moving = False
+        self.locked, self.last_box, self.last_seen = None, None, 0
+        self.prev = None                                      # (time, ex, ey)
+        self.last_err = (0.0, 0.0)
+        self.manual_end = self.manual_until = 0
+        self.motion = {}                                      # tid -> (last centre x, how much it moves)
+        self.still_since = None
 
-    def update(self, boxes, w, h):
+    # ---------- manual control ----------
+    def manual(self, dx, dy, pause=8.0):
         now = time.time()
-        if boxes:
-            x1, y1, x2, y2 = max(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
-            dx = ((x1 + x2) / 2 - w / 2) / (w / 2)          # -1 left ... +1 right
-            dy = ((y1 + y2) / 2 - h / 2) / (h / 2)          # -1 top  ... +1 bottom
-            px = 0 if abs(dx) < 0.15 else max(-1, min(1, dx)) * self.speed
-            py = 0 if abs(dy) < 0.2 else -max(-1, min(1, dy)) * self.speed
-            if px or py:
-                self.ptz.move(px * self.ix, py * self.iy); self.moved = True
+        self.ptz.move(dx * self.max_speed * self.ix, dy * self.max_speed * self.iy)
+        self.manual_end, self.manual_until = now + 1.2, now + pause
+        self.active, self.moved = False, True
+
+    def manual_stop(self):
+        self.ptz.stop(); self.manual_end = 0
+
+    def go_home(self):
+        self.ptz.home(); self.moved = False; self.manual_until = time.time() + 3
+
+    # ---------- target choice ----------
+    def _pick(self, persons, w, h, now):
+        ids = {t: b for t, b in persons}
+        for t, b in persons:                                  # who is moving? (moving people matter more)
+            cx = (b[0] + b[2]) / 2 / w
+            last, m = self.motion.get(t, (cx, 0.0))
+            self.motion[t] = (cx, 0.8 * m + 0.2 * abs(cx - last) * 20)
+        for t in [t for t in self.motion if t not in ids]:
+            del self.motion[t]
+        if self.locked in ids:
+            # keep the lock, unless our person stands still for 4 s while someone else is moving
+            if self.motion[self.locked][1] < 0.05:
+                self.still_since = self.still_since or now
             else:
-                self.ptz.stop()
-            self.active, self.last_seen = True, now
-        elif self.active and now - self.last_seen > 0.5:
-            self.ptz.stop()
-            self.active = False
-        elif not self.active and self.moved and now - self.last_seen > self.return_after:
-            self.ptz.home()                                  # lost the person -> back to start
-            self.moved = False
+                self.still_since = None
+            others = [p for p in persons if p[0] != self.locked and self.motion[p[0]][1] > 0.15]
+            if not (self.still_since and now - self.still_since > 4 and others):
+                return self.locked, ids[self.locked]
+            self.still_since = None
+            return max(others, key=lambda p: self.motion[p[0]][1])
+        if self.last_box is not None and now - self.last_seen < 1.0 and persons:
+            lx, ly = (self.last_box[0] + self.last_box[2]) / 2, (self.last_box[1] + self.last_box[3]) / 2
+            t, b = min(persons, key=lambda p: (((p[1][0] + p[1][2]) / 2 - lx) ** 2 + ((p[1][1] + p[1][3]) / 2 - ly) ** 2))
+            if abs((b[0] + b[2]) / 2 - lx) < 0.3 * w:
+                return t, b                                   # same person, new tracker ID
+        if not persons:
+            return None, None
+        def score(p):
+            b = p[1]
+            area = (b[2] - b[0]) * (b[3] - b[1])
+            off = abs((b[0] + b[2]) / 2 - w / 2) / w
+            return area * (1.5 - off) * (1 + 3 * self.motion.get(p[0], (0, 0))[1])
+        return max(persons, key=score)
+
+    def _speed(self, u, boost=False):
+        if abs(u) < 1e-3:
+            return 0.0
+        lim = min(1.0, self.max_speed * (1.8 if boost else 1.0))   # near the edge: turn faster
+        u = max(-lim, min(lim, u))
+        return round((u if abs(u) >= self.min_speed else self.min_speed * (1 if u > 0 else -1)) / 0.05) * 0.05
+
+    def update(self, persons, w, h):
+        """persons: list of (track_id, (x1,y1,x2,y2)) in pixels."""
+        now = time.time()
+        if self.manual_end and now > self.manual_end:         # manual button released / timed out
+            self.manual_stop()
+        if not self.enabled or now < self.manual_until:
+            return
+        tid, box = self._pick(persons, w, h, now)
+        if box is not None:
+            self.locked, self.last_box, self.last_seen = tid, box, now
+            x1, y1, x2, y2 = box
+            cx, cy = (x1 + x2) / 2, y1 + 0.35 * (y2 - y1)      # upper body
+            ex, ey = (cx - w / 2) / (w / 2), (cy - h / 2) / (h / 2)
+            dex = dey = 0.0
+            if self.prev and now - self.prev[0] > 0.02:
+                dt = now - self.prev[0]
+                dex, dey = (ex - self.prev[1]) / dt, (ey - self.prev[2]) / dt
+            self.prev = (now, ex, ey)
+            self.last_err = (ex, ey)
+            near = 1 - min(0.5, (y2 - y1) / h * 0.6)            # close/big person -> gentler
+            start_x, start_y = (0.10, 0.15) if self.moving else (0.20, 0.28)   # hysteresis
+            ux = 0 if abs(ex) < start_x else (self.kp * ex * (1.8 if abs(ex) > 0.6 else 1) + self.kd * dex) * near
+            uy = 0 if abs(ey) < start_y else -(self.kp * ey + self.kd * dey) * near * 0.7
+            sx, sy = self._speed(ux, abs(ex) > 0.6), self._speed(uy, abs(ey) > 0.7)
+            if sx or sy:
+                self.ptz.move(sx * self.ix, sy * self.iy); self.moving = self.moved = True
+            elif self.moving:
+                self.ptz.stop(); self.moving = False
+            self.active = True
+            return
+        # ---- nobody visible ----
+        since = now - self.last_seen
+        if self.active and since < self.search_time and abs(self.last_err[0]) > 0.55:
+            d = 1 if self.last_err[0] > 0 else -1               # ran out of the picture: follow that way
+            self.ptz.move(self._speed(0.4 * self.max_speed * d) * self.ix, 0); self.moving = self.moved = True
+        elif self.active and since > 0.4:
+            self.ptz.stop(); self.active = self.moving = False; self.locked, self.prev = None, None
+        elif not self.active and self.moved and since > self.return_after:
+            self.ptz.home(); self.moved = False

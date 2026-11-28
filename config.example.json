@@ -69,6 +69,8 @@
       "return_after": 2.0
     }
   ],
+  "disable_camera_tracking": true,
+  "restore_camera_tracking_on_exit": true,
   "loiter_seconds": 300,
   "fence_lines": [],
   "night": {

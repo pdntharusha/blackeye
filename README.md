@@ -16,7 +16,7 @@ a Telegram bot, phone viewing by QR code, and a 24/7 Ubuntu server mode.
 | Gate | Gate **open / partly open / closed** sensor, gate **zone** (area) for IN / OUT, plate-finder AI + Sri Lankan plate rules, snapshots, vehicles still inside |
 | Behaviour AI | Loitering, falls, fights, fence/wall climbing, motion detection |
 | Night guard | Intruder at night → camera siren + voice warning + Telegram photo |
-| PTZ | Moving lenses follow people and return to their start position 2 s after losing them |
+| PTZ | Smart tracking (locks on one person, prefers moving people, PD control, searches when they leave the picture, returns home after 2 s); turns off the camera's own tracker; manual control from the phone (arrows / home / auto on-off) and Telegram `/track` `/home` |
 | Telegram | Alerts with photos, `/status` `/snap` `/today` `/inside` `/plate`, Sinhala daily report |
 | Voice | Sinhala announcements ("WP CAB-1234 වාහනය ඇතුළු වුණා") |
 | Phone | Press **M** for a QR code → live hacker view in the phone browser (Wi-Fi or Tailscale) |

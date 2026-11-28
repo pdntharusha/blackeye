@@ -27,7 +27,12 @@ h1{margin:4px 0 0;font-size:34px;letter-spacing:5px;text-shadow:0 0 8px #0f0,0 0
 .h{color:#9f9;border-bottom:1px solid #0a0;margin-bottom:6px}.in{color:#0f0}.out{color:#fb0}
 button{background:#000;color:#0f0;border:1px solid #0f0;font-family:inherit;padding:7px 12px}
 .hint{font-size:11px;color:#6c6}
-.alr b,.alr{color:#f33;text-shadow:0 0 6px #f00}#lastal{border-color:#f33;animation:b 1s steps(2) infinite}
+.alr b,.alr{color:#f33;text-shadow:0 0 6px #f00}
+.ptz{border:1px solid #0a0;padding:8px;margin-top:8px;background:#010c}
+.pad{display:grid;grid-template-columns:repeat(3,64px);gap:6px;justify-content:center;margin:8px 0}
+.pad button{height:56px;font-size:22px;touch-action:none;user-select:none;-webkit-user-select:none}
+.pad button:active{background:#0f0;color:#000}.row{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+.on{background:#0f0!important;color:#000!important}#lastal{border-color:#f33;animation:b 1s steps(2) infinite}
 </style></head><body><canvas id="m"></canvas><div class="w">
 <h1>BLACKEYE</h1>
 <div class="sub">AI SURVEILLANCE // MOBILE UPLINK &nbsp;<span class="live">&#9679; LIVE</span> &nbsp;<span id="clk"></span></div>
@@ -47,6 +52,13 @@ button{background:#000;color:#0f0;border:1px solid #0f0;font-family:inherit;padd
 <div class="box"><b id="gate">-</b><span>GATE</span></div>
 </div>
 <div class="log alr" id="lastal" style="display:none"></div>
+<div class="ptz" id="ptzbox" style="display:none"><div class="h">[ CAMERA CONTROL ]</div>
+<div class="row" id="ptzcams"></div>
+<div class="pad"><span></span><button data-c="up">&#9650;</button><span></span>
+<button data-c="left">&#9664;</button><button data-c="home" style="font-size:13px">HOME</button><button data-c="right">&#9654;</button>
+<span></span><button data-c="down">&#9660;</button><span></span></div>
+<div class="row"><button id="autob">[ AUTO TRACK ]</button><span class="hint" id="ptzst"></span></div>
+<div class="hint" style="text-align:center;margin-top:6px">hold an arrow to turn - auto tracking pauses 8 s after you move it</div></div>
 <div class="log"><div class="h">[ EVENT LOG ]</div><div id="ev">waiting for data...</div></div>
 </div><script>
 var K="__K__",f=document.getElementById('f');
@@ -59,10 +71,24 @@ function up(){fetch('/api?k='+K).then(function(r){return r.json()}).then(functio
  $('al').textContent=d.alerts_today||0;$('gate').textContent=d.gate||'--';
  $('gate').style.color=/^OPEN/.test(d.gate)?'#f33':/PARTLY/.test(d.gate)?'#fb0':'#0f0';var la=$('lastal');
  if(d.alert){la.style.display='block';la.textContent='!! ALERT !!  '+d.alert}else{la.style.display='none'}
+ ptzUI(d.ptz||[]);
  var ev=$('ev');ev.innerHTML='';d.events.forEach(function(e){var x=document.createElement('div');
   x.className=e[2]=='IN'?'in':'out';x.textContent=e[0].slice(11)+'  '+e[2]+'  '+e[1].toUpperCase()+'  '+(e[3]||'');ev.appendChild(x)});
  if(!d.events.length)ev.textContent='no events yet';
 }).catch(function(){})}
+var cam=null,hold=null;
+function ptz(c){if(cam)fetch('/ptz?k='+K+'&cam='+cam+'&cmd='+c)}
+function ptzUI(list){var box=$('ptzbox');if(!list.length){box.style.display='none';return}box.style.display='block';
+ if(cam===null||!list.some(function(p){return p.cam==cam}))cam=list[0].cam;
+ var cs=$('ptzcams');if(cs.childElementCount!=list.length){cs.innerHTML='';list.forEach(function(p){var b=document.createElement('button');
+  b.textContent='CAM '+(p.cam<10?'0':'')+p.cam;b.onclick=function(){cam=p.cam;up()};b.dataset.cam=p.cam;cs.appendChild(b)})}
+ Array.prototype.forEach.call(cs.children,function(b){b.className=b.dataset.cam==cam?'on':''});
+ var me=list.filter(function(p){return p.cam==cam})[0];$('autob').className=me.auto?'on':'';$('ptzst').textContent=' '+me.state}
+document.querySelectorAll('.pad button').forEach(function(b){var c=b.dataset.c;
+ if(c=='home'){b.onclick=function(){ptz('home')};return}
+ b.addEventListener('pointerdown',function(e){e.preventDefault();ptz(c);hold=setInterval(function(){ptz(c)},400)});
+ ['pointerup','pointerleave','pointercancel'].forEach(function(ev){b.addEventListener(ev,function(){if(hold){clearInterval(hold);hold=null;ptz('stop')}})})});
+$('autob').onclick=function(){ptz(this.className=='on'?'auto_off':'auto_on');setTimeout(up,300)};
 setInterval(up,2000);up();
 setInterval(function(){$('clk').textContent=new Date().toLocaleTimeString()},1000);
 var c=$('m'),x=c.getContext('2d'),dr=[];function rs(){c.width=innerWidth;c.height=innerHeight;dr=Array(Math.ceil(c.width/14)).fill(0).map(function(){return Math.random()*-50})}
@@ -114,7 +140,7 @@ def load_key(folder):
 
 
 class Web:
-    def __init__(self, folder, port, get_stats):
+    def __init__(self, folder, port, get_stats, control=None):
         self.jpg, self.clients, self.key = None, 0, load_key(folder)
         self.url = f"http://{lan_ip()}:{port}/?k={self.key}"
         ts = tailscale_ip()
@@ -141,7 +167,15 @@ class Web:
                 if u.path == "/":
                     self._send(PAGE.replace("__K__", web.key).encode(), "text/html; charset=utf-8")
                 elif u.path == "/api":
-                    self._send(json.dumps(get_stats()).encode(), "application/json")
+                    st = {k: v for k, v in get_stats().items()}
+                    self._send(json.dumps(st).encode(), "application/json")
+                elif u.path == "/ptz" and control:
+                    q = parse_qs(u.query)
+                    try:
+                        res = control(q.get("cam", ["0"])[0], q.get("cmd", [""])[0])
+                    except Exception as e:
+                        res = {"ok": False, "error": str(e)}
+                    self._send(json.dumps(res).encode(), "application/json")
                 elif u.path == "/stream":
                     self.send_response(200)
                     self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
