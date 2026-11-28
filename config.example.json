@@ -92,6 +92,9 @@
   "restore_camera_tracking_on_exit": true,
   "loiter_seconds": 300,
   "fence_lines": [],
+  "ai_learning": true,
+  "ai_learn_days": 7,
+  "vehicle_match": 0.6,
   "night": {
     "start": "22:00",
     "end": "06:00",

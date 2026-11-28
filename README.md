@@ -14,6 +14,7 @@ a Telegram bot, phone viewing by QR code, and a 24/7 Ubuntu server mode.
 | Cameras | Finds RTSP streams automatically, splits each dual-lens feed into 2 views |
 | Detection | People (with pose skeleton) and Sri Lankan vehicles: car, van, three-wheeler, pickup, motorbike, bus, lorry |
 | Gate | Gate **open / partly open / closed** sensor, gate **zone** (area) for IN / OUT, plate-finder AI + Sri Lankan plate rules, snapshots, vehicles still inside |
+| Unsupervised AI | Learns what is normal per hour (weekday/weekend) and alerts on unusual activity; remembers vehicles by appearance (new vs regular, even without a plate); 👍/👎 feedback on Telegram |
 | Behaviour AI | Loitering, falls, fights, fence/wall climbing, motion detection |
 | Night guard | Intruder at night → camera siren + voice warning + Telegram photo |
 | PTZ | Smart tracking (locks on one person, prefers moving people, PD control, searches when they leave the picture, returns home after 2 s); turns off the camera's own tracker; manual control from the phone (arrows / home / auto on-off) and Telegram `/track` `/home` |
@@ -29,7 +30,8 @@ a Telegram bot, phone viewing by QR code, and a 24/7 Ubuntu server mode.
 | `blackeye.py` | Main program |
 | `hud.py` | Hacker-style screen: boot splash, camera HUD, analysis panel, QR |
 | `behavior.py` | Loitering / fall / fight / climbing rules |
-| `gate.py` | Gate zone IN / OUT logic |
+| `gate.py` | Gate zone IN / OUT logic, gate / door open sensor |
+| `learn.py` | Unsupervised learning: unusual-activity detector + vehicle memory |
 | `plates.py` | Plate finder + OCR + Sri Lankan plate rules |
 | `blackeye_vehicles.pt` | Vehicle AI with van / three-wheeler / pickup classes (YOLOE, text-prompted) |
 | `ptz.py` | Camera pan/tilt control (ONVIF, Tapo fallback) and auto-tracking |

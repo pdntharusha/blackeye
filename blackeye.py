@@ -49,6 +49,7 @@ from behavior import Behavior
 from plates import PlateReader
 from gate import GateZone, GateState
 import alerts as AL
+import learn
 
 GATE = cfg.get("gate_tile", 1) - 1          # which view is the gate (1-4)
 LINE = cfg.get("gate_line", 0.6)            # line position, 0 = top, 1 = bottom
@@ -76,6 +77,7 @@ db.execute("""CREATE TABLE IF NOT EXISTS gate_log(
 db.execute("""CREATE TABLE IF NOT EXISTS alerts(
     id INTEGER PRIMARY KEY, time TEXT, type TEXT, view INTEGER, snapshot TEXT)""")
 db.commit()
+learn.setup_tables(db)
 splash.boot("DATABASE CONNECTED")
 
 def save_snap(img, name):
@@ -196,13 +198,13 @@ last_alert_at = {}
 current_alert = {"text": None, "until": 0, "views": {}}
 tg = None
 
-def raise_alert(kind, view, frame, cooldown=90):
-    key = (kind, view)
+def raise_alert(kind, view, frame, cooldown=90, texts=None, ai_id=None):
+    key = (kind, view) if not texts else (kind, texts[0])
     now = time.time()
     if now - last_alert_at.get(key, 0) < cooldown:
         return
     last_alert_at[key] = now
-    screen, si_text, si_voice = ALERT_TEXT[kind]
+    screen, si_text, si_voice = texts or ALERT_TEXT[kind]
     t, path = save_snap(frame, f"ALERT_{kind}_cam{view + 1}")
     db.execute("INSERT INTO alerts(time,type,view,snapshot) VALUES(?,?,?,?)",
                (t.strftime("%Y-%m-%d %H:%M:%S"), kind, view + 1, path)); db.commit()
@@ -212,8 +214,9 @@ def raise_alert(kind, view, frame, cooldown=90):
     if kind in ("intruder", "climbing") and NIGHT.get("siren", True):
         siren.trigger()
     if tg:
+        buttons = [[("👍 ඇත්ත ප්‍රශ්නයක්", f"fb:{ai_id}:real"), ("👎 සාමාන්‍යයි", f"fb:{ai_id}:normal")]] if ai_id else None
         tg.send(f"{si_text}\n📷 CAM {view + 1:02d}  •  {t:%Y-%m-%d %H:%M:%S}",
-                cv2.imencode(".jpg", frame)[1].tobytes())
+                cv2.imencode(".jpg", frame)[1].tobytes(), buttons=buttons)
 
 def window_closed():
     if HEADLESS:
@@ -319,6 +322,15 @@ def main():
         splash.boot("GATE ZONE ARMED  >>  IN / OUT BY ZONE")
     vviews = cfg.get("vehicle_views", "all")
     splash.boot("BEHAVIOUR AI  >>  LOITERING / FALL / FIGHT / CLIMB" + ("" if USE_POSE else "  (NO POSE)"))
+    # unsupervised AI: learns what's normal here
+    activity = vmem = None
+    if cfg.get("ai_learning", True):
+        activity = learn.ActivityModel(DB_PATH, cfg.get("ai_learn_days", 7))
+        activity.refresh(force=True)
+        vmem = learn.VehicleMemory(DB_PATH, HERE, cfg.get("vehicle_match", 0.6), cfg.get("ai_learn_days", 7))
+        splash.boot(f"AI BRAIN (UNSUPERVISED)  >>  {activity.status()}  |  {len(vmem.clusters)} VEHICLES KNOWN")
+    motion_acc, acc_hour, ai_tick = collections.defaultdict(float), None, 0
+    veh_tag = {}
     splash.boot("NIGHT GUARD  >>  " + ("SIREN READY" if siren.ok else "NO SIREN (set tapo_cloud_password)"),
                 "OK" if siren.ok else "--")
     splash.boot("SINHALA VOICE  >>  " + ("READY" if voice.ok else "OFF (needs edge-tts + a speaker)"),
@@ -332,6 +344,14 @@ def main():
     def tg_handler(text):
         cmd, _, arg = text.partition(" ")
         cmd = cmd.lower().split("@")[0]
+        if cmd == "/ai":
+            if not activity:
+                return "AI learning is off.", None
+            lines = [f"🧠 BLACKEYE AI: {activity.status()}  ({activity.days} දින දත්ත)"]
+            for cid, c in vmem.top(5):
+                lines.append(f"• #{cid} {AL.VEH_SHORT.get(c['type'], c['type'])} — {c['count']} වතාවක් "
+                             f"{'(' + ', '.join(sorted(c['plates'])) + ')' if c['plates'] else ''} අන්තිම: {c['last'][5:16]}")
+            return "\n".join(lines), None
         if cmd == "/track":
             if not trackers:
                 return "No PTZ cameras configured.", None
@@ -370,10 +390,23 @@ def main():
         return ("🛡️ BLACKEYE commands:\n/status - දැන් තත්ත්වය\n/snap - live photo\n/today - අද වාර්තාව\n"
                 "/inside - ඇතුළේ ඇති වාහන\n/plate CAB-1234 - වාහනයක history\n"
                 "/gate - ගේට්ටුවේ තත්ත්වය\n/gateclosed - ගේට්ටුව වසා ඇති විදිහ set කරන්න\n"
-                "/track on|off - auto tracking\n/home - cameras ආපසු start position එකට"), None
+                "/track on|off - auto tracking\n/home - cameras ආපසු start position එකට\n"
+                "/ai - AI ඉගෙනගත් දේ / නිතර එන වාහන"), None
+
+    def tg_feedback(data):
+        try:
+            _, aid, verdict = data.split(":")
+            dbf = sqlite3.connect(DB_PATH)
+            dbf.execute("UPDATE ai_events SET feedback=? WHERE id=?", (verdict, int(aid))); dbf.commit()
+            if activity:
+                activity.refresh(force=True)
+            return "✅ හරි, ඉගෙනගත්තා" if verdict == "normal" else "👍 හරි, මතක තියාගත්තා"
+        except Exception:
+            return "?"
 
     if TCFG.get("token"):
         tg = AL.Telegram(TCFG["token"], TCFG.get("chat_ids", []), tg_handler)
+        tg.on_callback = tg_feedback
         splash.boot("TELEGRAM BOT ONLINE")
         tg.send("🛡️ BLACKEYE ONLINE — system started.")
 
@@ -414,13 +447,32 @@ def main():
     blank = np.zeros((hud.TH, hud.TW, 3), np.uint8)
 
     def announce(key, name, direction, plate, crop):
+        info = None
+        if vmem and crop is not None and crop.size:
+            try:
+                info = vmem.identify(crop, name, plate, event_id=plate_event.get(key))
+            except Exception:
+                info = None
+        if info:
+            veh_tag[key] = "NEW" if info["new"] else f"x{info['count']}"
+            if not plate and info["plates"]:
+                plate = info["plates"][-1]                   # known vehicle: remember its plate
         if VCFG.get("announce_vehicles", True):
             word = "ඇතුළු වුණා" if direction == "IN" else "පිටව ගියා"
             one, the = AL.VEH_SI.get(name, ("වාහනයක්", "වාහනය"))
-            voice.say(f"{AL.spell_plate(plate)} {the} {word}" if plate else f"{one} {word}")
+            pre = "අලුත් වාහනයක්! " if info and info["new"] else ""
+            voice.say(pre + (f"{AL.spell_plate(plate)} {the} {word}" if plate else f"{one} {word}"))
         if tg and TCFG.get("vehicle_events", True):
+            if info and info["new"]:
+                memo = "\n🆕 අලුත් වාහනයක් — මීට පෙර දැකලා නැහැ"
+            elif info and info["count"] > 1:
+                memo = f"\n✅ නිතර එන වාහනයක් — {info['count']} වතාවක් දැකලා (මුලින්ම {info['first'][:10]})"
+            elif info and info["learning"]:
+                memo = "\n🧠 AI තවම ඉගෙන ගනිමින්"
+            else:
+                memo = ""
             tg.send(f"{'🟢 ඇතුළට' if direction == 'IN' else '🔴 පිටතට'}  {AL.VEH_SI.get(name, (name,))[0]} ({name})  "
-                    f"{plate or '(plate කියවිය නොහැක)'}",
+                    f"{plate or '(plate කියවිය නොහැක)'}{memo}",
                     cv2.imencode(".jpg", crop)[1].tobytes() if crop is not None and crop.size else None)
 
     if HEADLESS:
@@ -518,7 +570,7 @@ def main():
 
             for tid, box, name, cf in vehicles:
                 key = (i, "v", tid)
-                label = f"{name.upper()} {cf:.0%}"
+                label = f"{name.upper()} {cf:.0%}" + (f" {veh_tag[key]}" if key in veh_tag else "")
                 if i == GATE and gate_check(key, box, name, True):
                     s, events, n_alerts = stats()
                 if (i + 1) in PLATE_VIEWS and not ocr_done and frame_no % 3 == 0 and ocr_q.empty():
@@ -616,7 +668,30 @@ def main():
         if alert_text:
             hud.alert_banner(grid, alert_text)
 
+        frame_dt = min(2.0, now - t_last)
         fps = 0.9 * fps + 0.1 / max(now - t_last, 1e-3); t_last = now
+
+        # ---- unsupervised AI: record activity, look for unusual hours ----
+        if activity:
+            hour_key = datetime.datetime.now().strftime("%Y-%m-%d %H")
+            if hour_key != acc_hour:
+                motion_acc.clear(); acc_hour = hour_key
+            for mv in motion_views:
+                motion_acc[mv] += frame_dt
+            if now - ai_tick > 60:                           # once a minute
+                ai_tick = now
+                for vi in range(1, len(tiles) + 1):          # also proves BLACKEYE was running this hour
+                    db.execute("INSERT OR REPLACE INTO activity VALUES(?,?,?,?,?)",
+                               (hour_key, vi, round(motion_acc[vi], 1), live_p, live_v))
+                db.commit()
+                ptz_views = {t + 1 for t in trackers}
+                for feat, val, exp, text in activity.check(motion_now={v_: s_ for v_, s_ in motion_acc.items()
+                                                                       if v_ not in ptz_views}):
+                    view = (int(feat[-1]) - 1) if feat.startswith("motion_cam") else GATE
+                    raise_alert("unusual", view, last_frame["img"] if last_frame["img"] is not None else tiles[0],
+                                cooldown=0, texts=("UNUSUAL ACTIVITY", f"🧠 අසාමාන්‍ය දෙයක්: {text}",
+                                                   "අවධානයට! අසාමාන්‍ය ක්‍රියාකාරකමක් හඳුනාගත්තා."),
+                                ai_id=activity.last_event_id())
         if frame_no % 30 == 0:
             s, events, n_alerts = stats()
         code = {"AUTO": "OK", "TRACKING": "TRK", "MANUAL": "MAN", "OFF": "OFF", "ERROR": "ERR", "CONNECTING": ".."}
@@ -625,7 +700,8 @@ def main():
         side = hud.panel(grid.shape[0], s, events, fps, len(readers), len(tiles), live_p, live_v,
                          last_plate, motion_views, ptz_status, web.clients if web else None,
                          night, n_alerts, alert_text,
-                         (gate_state.state, gate_state.pct) if gate_state else None)
+                         (gate_state.state, gate_state.pct) if gate_state else None,
+                         activity.status() if activity else None)
         out = np.hstack([grid, side])
         last_frame["img"] = out
 
@@ -633,7 +709,8 @@ def main():
         STATE.update(people_in=s[0], people_out=s[1], veh_in=s[2], veh_out=s[3], inside=s[4],
                      persons=live_p, vehicles=live_v, last_plate=last_plate, motion=motion_views,
                      events=events, alerts_today=n_alerts, alert=alert_text,
-                     gate=(f"{gate_state.state} {gate_state.pct:.0%}" if gate_state else "--"))
+                     gate=(f"{gate_state.state} {gate_state.pct:.0%}" if gate_state else "--"),
+                     ai=activity.status() if activity else "--")
         if web and web.clients > 0 and frame_no % 2 == 0:
             web.jpg = cv2.imencode(".jpg", cv2.resize(out, (1260, 540)), [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
 

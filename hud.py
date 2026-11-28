@@ -211,7 +211,7 @@ def qr_overlay(img, qr, url, clients, label="WI-FI"):
 
 # ---------------- analysis side panel ----------------
 def panel(height, s, events, fps, cams, views, live_p, live_v, last_plate, motion_views=(), ptz_status="OFF",
-          phones=None, night=False, alerts_today=0, last_alert=None, gate=None):
+          phones=None, night=False, alerts_today=0, last_alert=None, gate=None, ai=None):
     p = np.zeros((height, PW, 3), np.uint8); p[:] = (0, 10, 0)
     cv2.line(p, (1, 0), (1, height), GREEN, 2)
     glow(p, "BLACKEYE", (22, 50), 1.5, 2)
@@ -235,6 +235,8 @@ def panel(height, s, events, fps, cams, views, live_p, live_v, last_plate, motio
     row("MOBILE LINKS", "--" if phones is None else phones, CYAN if phones else GREEN)
     row("PTZ TRACKING", ptz_status, RED if ("ERR" in ptz_status or "TRK" in ptz_status) else GREEN)
     row("NIGHT GUARD", "ARMED" if night else "STANDBY", RED if night else GREEN)
+    if ai:
+        row("AI BRAIN", ai, CYAN if ai.startswith("LEARN") else GREEN)
     y += 6; head("TODAY")
     row("PEOPLE  IN / OUT", f"{s[0]} / {s[1]}")
     row("VEHICLES IN / OUT", f"{s[2]} / {s[3]}")

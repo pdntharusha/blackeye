@@ -95,19 +95,27 @@ class Telegram:
         threading.Thread(target=self._sender, daemon=True).start()
         threading.Thread(target=self._poller, daemon=True).start()
 
-    def send(self, text, jpg=None, chat=None):
+    on_callback = None                                   # fn(data) -> reply text, for 👍/👎 buttons
+
+    def send(self, text, jpg=None, chat=None, buttons=None):
+        """buttons: [[(label, data), ...]] -> tappable buttons under the message."""
         for c in ([chat] if chat else self.chats):
-            self.q.put((c, text, jpg))
+            self.q.put((c, text, jpg, buttons))
 
     def _sender(self):
         while True:
-            c, text, jpg = self.q.get()
+            c, text, jpg, buttons = self.q.get()
             try:
+                extra = {}
+                if buttons:
+                    import json as _json
+                    extra["reply_markup"] = _json.dumps({"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row]
+                                                                            for row in buttons]})
                 if jpg:
-                    requests.post(self.api + "sendPhoto", data={"chat_id": c, "caption": text[:1000]},
+                    requests.post(self.api + "sendPhoto", data={"chat_id": c, "caption": text[:1000], **extra},
                                   files={"photo": ("blackeye.jpg", jpg, "image/jpeg")}, timeout=20)
                 else:
-                    requests.post(self.api + "sendMessage", data={"chat_id": c, "text": text[:4000]}, timeout=20)
+                    requests.post(self.api + "sendMessage", data={"chat_id": c, "text": text[:4000], **extra}, timeout=20)
             except Exception:
                 time.sleep(5)
 
@@ -118,6 +126,18 @@ class Telegram:
                 r = requests.get(self.api + "getUpdates", params={"timeout": 30, "offset": offset}, timeout=40).json()
                 for u in r.get("result", []):
                     offset = u["update_id"] + 1
+                    cq = u.get("callback_query")
+                    if cq:                                       # someone tapped 👍 / 👎
+                        chat = str(cq.get("message", {}).get("chat", {}).get("id", ""))
+                        reply = self.on_callback(cq.get("data", "")) if (self.on_callback and chat in self.chats) else "—"
+                        requests.post(self.api + "answerCallbackQuery",
+                                      data={"callback_query_id": cq["id"], "text": reply or "OK"}, timeout=10)
+                        mid = cq.get("message", {}).get("message_id")
+                        if mid and chat in self.chats:
+                            requests.post(self.api + "editMessageReplyMarkup",
+                                          data={"chat_id": chat, "message_id": mid, "reply_markup": '{"inline_keyboard":[]}'},
+                                          timeout=10)
+                        continue
                     msg = u.get("message") or {}
                     chat, text = str(msg.get("chat", {}).get("id", "")), (msg.get("text") or "").strip()
                     if not chat or not text:
@@ -140,7 +160,7 @@ VEH_SI = {  # name: (a ..., the ...)
 }
 VEH_SHORT = {"car": "කාර්", "van": "වෑන්", "three-wheeler": "ත්‍රීවීල්", "motorbike": "බයික්",
              "bus": "බස්", "lorry": "ලොරි", "pickup": "පිකප්"}
-ALERT_SI = {"intruder": "රාත්‍රී ආගන්තුකයන්", "loitering": "රැඳී සිටීම්", "fall": "වැටීම්",
+ALERT_SI = {"unusual": "AI අසාමාන්‍ය", "intruder": "රාත්‍රී ආගන්තුකයන්", "loitering": "රැඳී සිටීම්", "fall": "වැටීම්",
             "fight": "ගැටුම්", "climbing": "තාප්ප නැගීම්", "gate_night": "රෑ ගේට්ටුව ඇරීම්",
             "gate_left_open": "ගේට්ටුව ඇරලා තැබීම්"}
 
@@ -175,6 +195,11 @@ def today_report(db_path, day=None):
         g_part = db.execute("SELECT COUNT(*) FROM gate_log WHERE state='PARTLY OPEN' AND time LIKE ?", (day + "%",)).fetchone()[0]
         lines.append(f"🚪 ගේට්ටුව: සම්පූර්ණයෙන් ඇරිය වාර {g_open}, ටිකක් ඇරිය වාර {g_part}")
     except sqlite3.OperationalError:
+        pass
+    try:
+        import learn
+        lines += learn.report_lines(db_path, day)
+    except Exception:
         pass
     lines.append("⚠️ අනතුරු ඇඟවීම්: " + ", ".join(f"{ALERT_SI[k]} {alerts.get(k, 0)}" for k in ALERT_SI))
     return "\n".join(lines)
