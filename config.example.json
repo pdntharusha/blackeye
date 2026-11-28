@@ -35,6 +35,25 @@
     ]
   ],
   "gate_inside": "left",
+  "gate_door": [
+    [
+      0.609,
+      0.472
+    ],
+    [
+      0.695,
+      0.472
+    ],
+    [
+      0.695,
+      0.75
+    ],
+    [
+      0.609,
+      0.75
+    ]
+  ],
+  "gate_slide": "right",
   "gate_sensor": true,
   "gate_open_alert_minutes": 10,
   "model": "yolo11n.pt",

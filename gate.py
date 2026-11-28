@@ -71,7 +71,8 @@ class GateState:
     """
     SIZE = (240, 120)
 
-    def __init__(self, folder, polygon, strips=24, closed_below=0.12, open_above=0.75, hold=1.5):
+    def __init__(self, folder, polygon, strips=24, closed_below=0.07, open_above=0.75, hold=1.5,
+                 door=None, slide="right"):
         self.dir = os.path.join(folder, "gate_ref")
         os.makedirs(self.dir, exist_ok=True)
         self.poly_n = np.array(polygon, np.float32)
@@ -80,6 +81,9 @@ class GateState:
         self.pct, self.raw, self.state, self.since = 0.0, 0.0, "NOT SET", time.time()
         self.cand, self.cand_t, self.mode = None, 0, "day"
         self.clahe = cv2.createCLAHE(2.0, (4, 4))
+        self.door_n = np.array(door, np.float32) if door else None   # small walk-in door box (normalised)
+        self.slide = slide                                    # gate panel moves "right" (gap opens on the left)
+        self.door = 0.0
 
     def _load(self, mode):
         p = os.path.join(self.dir, f"closed_{mode}.png")
@@ -106,21 +110,32 @@ class GateState:
         g, _ = self._warp(tile)
         self.refs[self.mode] = g
         cv2.imwrite(os.path.join(self.dir, f"closed_{self.mode}.png"), g.astype(np.uint8))
-        self.state, self.pct, self.since, self.cand = "CLOSED", 0.0, time.time(), None
+        self.state, self.pct, self.door, self.since, self.cand = "CLOSED", 0.0, 0.0, time.time(), None
         return self.mode
+
+    def _door_strips(self, M, w, h):
+        """Which strips belong to the small door (from its image box)."""
+        if self.door_n is None:
+            return set()
+        pts = cv2.perspectiveTransform((self.door_n * [w, h]).astype(np.float32)[None], M)[0]
+        sw = self.SIZE[0] / self.strips
+        a, b = max(0, int(pts[:, 0].min() // sw)), min(self.strips, int(pts[:, 0].max() // sw) + 1)
+        return set(range(a, b))
 
     def update(self, tile, occluders=(), now=None):
         """occluders: boxes (x1,y1,x2,y2) of people/vehicles in tile pixels.
-        Returns new state ('OPEN', 'PARTLY OPEN', 'CLOSED') when it changes, else None."""
+        Returns the new state when it changes ('CLOSED', 'DOOR OPEN', 'PARTLY OPEN', 'OPEN'), else None."""
         now = now or time.time()
         self.mode = self.light_mode(tile)
         ref = self.refs.get(self.mode)
         if ref is None:
             self.state = "NOT SET"
             return None
+        h, w = tile.shape[:2]
         g, M = self._warp(tile)
         W, H = self.SIZE
         sw = W / self.strips
+        door = self._door_strips(M, w, h)
         blocked = np.zeros(self.strips, bool)                 # strips hidden behind someone
         for x1, y1, x2, y2 in occluders:
             pts = cv2.perspectiveTransform(np.float32([[[x1, y1], [x2, y1], [x1, y2], [x2, y2]]]), M)[0]
@@ -128,25 +143,63 @@ class GateState:
             if b < 0 or a > W or pts[:, 1].max() < 0 or pts[:, 1].min() > H:
                 continue
             blocked[max(0, int(a // sw)):min(self.strips, int(b // sw) + 1)] = True
-        changed, valid = 0, 0
+        changed = np.zeros(self.strips, bool)
         for j in range(self.strips):
             if blocked[j]:
                 continue
             a = g[:, int(j * sw):int((j + 1) * sw)]
             b = ref[:, int(j * sw):int((j + 1) * sw)]
             sa, sb = a.std(), b.std()
-            if sa > 6 and sb > 6:
-                ncc = float(((a - a.mean()) * (b - b.mean())).mean() / (sa * sb))
-            else:
-                ncc = 1.0                                     # flat strip: judge by brightness only
-            valid += 1
-            changed += (ncc < 0.45) or abs(a.mean() - b.mean()) > 40
-        if valid < self.strips * 0.3:                         # gate mostly hidden: keep last state
+            ncc = float(((a - a.mean()) * (b - b.mean())).mean() / (sa * sb)) if sa > 6 and sb > 6 else 1.0
+            changed[j] = (ncc < 0.45) or abs(a.mean() - b.mean()) > 40
+        valid = ~blocked
+        if valid.sum() < self.strips * 0.3:                   # gate mostly hidden: keep last state
             return None
-        self.raw = changed / valid
+
+        # ---- main gate: find how far the gate panel has slid ----
+        # if the panel moved right by s pixels, the current picture from x=s onward looks like the
+        # closed picture from x=0 -> try every shift and keep the best match
+        colok = np.repeat(valid, int(np.ceil(sw)))[:W]          # columns not hidden by people
+        def ncc(a, b, m):
+            if m.sum() < 20:
+                return -1.0
+            a, b = a[:, m], b[:, m]
+            a, b = a - a.mean(), b - b.mean()
+            d = np.sqrt((a * a).mean() * (b * b).mean())
+            return float((a * b).mean() / d) if d > 1e-3 else -1.0
+        base = ncc(ref, g, colok)
+        best_s, best = 0, base
+        for sft in range(4, W - 24, 2):
+            if self.slide == "right":
+                v = ncc(ref[:, :W - sft], g[:, sft:], colok[sft:] & colok[:W - sft])
+            else:
+                v = ncc(ref[:, sft:], g[:, :W - sft], colok[:W - sft] & colok[sft:])
+            if v > best:
+                best_s, best = sft, v
+        slide_frac = 0.0
+        if best_s and best > 0.5 and best > base + 0.15:
+            slide_frac = best_s / W                              # gate slid this much
+        elif changed[valid].mean() > 0.85:
+            slide_frac = 1.0                                     # whole gate looks different: fully open
+        # ---- small door: only the door strips changed, the gate itself did not move ----
+        dv = [j for j in door if valid[j]]
+        door_frac = (sum(changed[j] for j in dv) / len(dv)) if dv and slide_frac == 0 else 0.0
+        rest = [j for j in range(self.strips) if j not in door and valid[j]]
+        if door and rest and sum(changed[j] for j in rest) / len(rest) > 0.3:
+            door_frac = 0.0                                   # lots changed outside the door: not a door event
+
+        self.raw = slide_frac if door else float(changed[valid].mean())
         self.pct = 0.7 * self.pct + 0.3 * self.raw
-        new = "CLOSED" if self.pct < self.lo else "OPEN" if self.pct > self.hi else "PARTLY OPEN"
-        if self.state == "CLOSED" and not blocked.any() and self.raw < 0.05:
+        self.door = 0.7 * self.door + 0.3 * door_frac
+        if self.pct > self.hi:
+            new = "OPEN"
+        elif self.pct > self.lo:
+            new = "PARTLY OPEN"
+        elif self.door > 0.5:
+            new = "DOOR OPEN"
+        else:
+            new = "CLOSED"
+        if self.state == "CLOSED" and not blocked.any() and not changed.any():
             self.refs[self.mode] = 0.97 * ref + 0.03 * g     # follow slow light changes
         if new == self.state:
             self.cand = None

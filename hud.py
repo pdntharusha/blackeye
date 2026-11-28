@@ -108,15 +108,21 @@ def draw_view(view, idx, is_gate, dets, line_y=None, motion=(), tracking=None, f
         if tracking == "TRACKING":
             cv2.drawMarker(view, (TW // 2, TH // 2), RED, cv2.MARKER_CROSS, 30, 1)
     if gate_poly is not None:                                # gate zone (area) instead of a line
-        state, pct = gate_status or ("", 0)
-        zc = {"CLOSED": GREEN, "PARTLY OPEN": AMBER, "OPEN": RED}.get(state, AMBER)
+        state, pct, door = (tuple(gate_status) + (None,))[:3] if gate_status else ("", 0, None)
+        zc = {"CLOSED": GREEN, "PARTLY OPEN": AMBER, "OPEN": RED, "DOOR OPEN": CYAN}.get(state, AMBER)
         ov = view.copy()
         cv2.fillPoly(ov, [gate_poly], zc)
         cv2.addWeighted(ov, 0.18, view, 0.82, 0, view)
         cv2.polylines(view, [gate_poly], True, zc, 2, AA)
+        if door:                                              # small walk-in door
+            dp = (np.array(door, np.float32) * [TW, TH]).astype(np.int32)
+            cv2.polylines(view, [dp], True, CYAN if state == "DOOR OPEN" else (0, 160, 0), 1, AA)
+            cv2.putText(view, "DOOR", (int(dp[:, 0].min()) + 2, int(dp[:, 1].max()) - 4), F, 0.4,
+                        CYAN if state == "DOOR OPEN" else (0, 160, 0), 1, AA)
         x, y = gate_poly[:, 0].min(), gate_poly[:, 1].min()
         arrow = {"left": "<- IN", "right": "IN ->", "up": "IN ^", "down": "IN v"}.get(gate_inside, "IN")
-        txt = f"GATE: {state} {pct:.0%}" if state and state != "NOT SET" else (
+        txt = "GATE: DOOR OPEN" if state == "DOOR OPEN" else f"GATE: CLOSED" if state == "CLOSED" else \
+              f"GATE: {state} {pct:.0%}" if state and state != "NOT SET" else (
               "GATE: NOT SET - PRESS G" if state == "NOT SET" else "GATE ZONE")
         (tw, th), _ = cv2.getTextSize(f"{txt}  {arrow}", F, 0.5, 2)
         tx, ty = int(min(x, TW - tw - 6)), max(th + 6, int(y) - 8)
@@ -241,8 +247,8 @@ def panel(height, s, events, fps, cams, views, live_p, live_v, last_plate, motio
     row("LAST ALERT", (last_alert or "--")[:20], RED if last_alert else GREEN)
     if gate:
         gs, gp = gate
-        row("GATE", f"{gs} {gp:.0%}" if gs not in ("NOT SET", "CLOSED") else gs,
-            {"CLOSED": GREEN, "OPEN": RED}.get(gs, AMBER))
+        row("GATE", f"{gs} {gp:.0%}" if gs not in ("NOT SET", "CLOSED", "DOOR OPEN") else gs,
+            {"CLOSED": GREEN, "OPEN": RED, "DOOR OPEN": CYAN}.get(gs, AMBER))
     y += 6; head("EVENT LOG")
     for t, kind, d, plate in events:
         if y > height - 36:

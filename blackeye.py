@@ -188,8 +188,10 @@ ALERT_TEXT = {  # type: (screen text, Sinhala Telegram text, Sinhala voice)
     "gate_night": ("GATE OPENED AT NIGHT", "🚪 රෑ ගේට්ටුව ඇරියා!",      "අවවාදයයි! රාත්‍රියේ ගේට්ටුව විවෘත කළා."),
     "gate_left_open": ("GATE LEFT OPEN", "🚪 ගේට්ටුව දිගු වේලාවක් ඇරලා", "ගේට්ටුව වසන්න අමතක වෙලා වගේ."),
 }
-GATE_SI = {"OPEN": "විවෘතයි", "PARTLY OPEN": "ටිකක් ඇරලා", "CLOSED": "වසා ඇත", "NOT SET": "set කර නැත"}
-GATE_VOICE = {"OPEN": "විවෘත කළා", "PARTLY OPEN": "ටිකක් ඇරියා", "CLOSED": "වැසුවා"}
+GATE_SI = {"OPEN": "විවෘතයි", "PARTLY OPEN": "ටිකක් ඇරලා", "CLOSED": "වසා ඇත", "NOT SET": "set කර නැත",
+           "DOOR OPEN": "කුඩා දොර ඇරලා"}
+GATE_VOICE = {"OPEN": "ගේට්ටුව විවෘත කළා", "PARTLY OPEN": "ගේට්ටුව ටිකක් ඇරියා", "CLOSED": "ගේට්ටුව වැසුවා",
+              "DOOR OPEN": "කුඩා දොර ඇරියා", "DOOR CLOSED": "කුඩා දොර වැසුවා"}
 last_alert_at = {}
 current_alert = {"text": None, "until": 0, "views": {}}
 tg = None
@@ -301,7 +303,8 @@ def main():
     behavior = Behavior(cfg.get("loiter_seconds", 300), cfg.get("fence_lines", []), skip_views=trackers.keys())
     fence_at = {f["tile"] - 1: f["y"] for f in cfg.get("fence_lines", [])}
     gate_zone = GateZone(cfg["gate_zone"], cfg.get("gate_inside", "left")) if cfg.get("gate_zone") else None
-    gate_state = GateState(HERE, cfg["gate_zone"]) if gate_zone and cfg.get("gate_sensor", True) else None
+    gate_state = GateState(HERE, cfg["gate_zone"], door=cfg.get("gate_door"), slide=cfg.get("gate_slide", "right")) \
+        if gate_zone and cfg.get("gate_sensor", True) else None
     GATE_OPEN_MIN = cfg.get("gate_open_alert_minutes", 10)
     calib = {"now": False, "chat": None}
     if gate_state:
@@ -532,6 +535,7 @@ def main():
                     mode = gate_state.calibrate(tile)
                     splash.boot(f"GATE SENSOR SET  >>  CLOSED GATE SAVED ({mode.upper()})")
                     voice.say("ගේට්ටුව වසා ඇති විදිහ මතක තියාගත්තා.")
+                prev_gate = gate_state.state
                 gev = gate_state.update(tile, [p[1] for p in persons] + [v_[1] for v_ in vehicles], now)
                 if gev:
                     zone = gate_zone.poly(w, h).astype(np.float32)
@@ -541,14 +545,15 @@ def main():
                     db.execute("INSERT INTO gate_log(time,state,percent,by_person,snapshot) VALUES(?,?,?,?,?)",
                                (t.strftime("%Y-%m-%d %H:%M:%S"), gev, int(gate_state.pct * 100), int(by), path))
                     db.commit()
-                    si = GATE_SI[gev]
-                    voice.say(f"{'කෙනෙක් ' if by and gev != 'CLOSED' else ''}ගේට්ටුව {GATE_VOICE[gev]}")
+                    vkey = "DOOR CLOSED" if (gev == "CLOSED" and prev_gate == "DOOR OPEN") else gev
+                    voice.say(f"{'කෙනෙක් ' if by and gev != 'CLOSED' else ''}{GATE_VOICE[vkey]}")
                     if tg:
-                        tg.send(f"🚪 ගේට්ටුව {si}  ({gate_state.pct:.0%})" + ("\n👤 කෙනෙක් ගේට්ටුව ළඟ" if by else "")
+                        pct_txt = "" if gev in ("DOOR OPEN", "CLOSED") else f"  ({gate_state.pct:.0%})"
+                        tg.send(f"🚪 {GATE_VOICE[vkey]}{pct_txt}" + ("\n👤 කෙනෙක් ගේට්ටුව ළඟ" if by else "")
                                 + f"\n{t:%Y-%m-%d %H:%M:%S}", cv2.imencode(".jpg", tile)[1].tobytes())
                     if night and gev != "CLOSED":
                         raise_alert("gate_night", i, tile)
-                if gate_state.state in ("OPEN", "PARTLY OPEN") and now - gate_state.since > GATE_OPEN_MIN * 60:
+                if gate_state.state in ("OPEN", "PARTLY OPEN", "DOOR OPEN") and now - gate_state.since > GATE_OPEN_MIN * 60:
                     raise_alert("gate_left_open", i, tile, cooldown=GATE_OPEN_MIN * 60)
 
             # --- PTZ: follow the biggest person ---
@@ -565,7 +570,7 @@ def main():
                                    mboxes, ptz_state(i, tracker) if tracker else None,
                                    int(fence_at[i] * hud.TH) if i in fence_at else None,
                                    current_alert["views"].get(i, 0) > now, gpoly, cfg.get("gate_inside", "left"),
-                                   (gate_state.state, gate_state.pct) if (gate_state and i == GATE) else None)
+                                   (gate_state.state, gate_state.pct, cfg.get("gate_door")) if (gate_state and i == GATE) else None)
             live_p += p_; live_v += v_
             views.append(v)
 
