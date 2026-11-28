@@ -251,11 +251,12 @@ def panel(height, s, events, fps, cams, views, live_p, live_v, last_plate, motio
             {"CLOSED": GREEN, "OPEN": RED, "DOOR OPEN": CYAN}.get(gs, AMBER))
     y += 6; head("EVENT LOG")
     for t, kind, d, plate in events:
-        if y > height - 36:
+        if y > height - 56:
             break
         c = GREEN if d == "IN" else AMBER
         cv2.putText(p, f"{t[11:19]} {d:<3} {kind[:9]:<9} {plate or ''}"[:42], (24, y), FP, 1.0, c, 1, AA)
         y += 20
-    cv2.line(p, (20, height - 30), (PW - 20, height - 30), DGREEN, 1)
-    cv2.putText(p, "[M] QR   [G] GATE CLOSED   [Q] QUIT", (24, height - 10), F, 0.5, (180, 255, 180), 1, AA)
+    cv2.line(p, (20, height - 50), (PW - 20, height - 50), DGREEN, 1)
+    cv2.putText(p, "[M] QR   [G] GATE CLOSED   [Q] QUIT", (24, height - 30), F, 0.5, (180, 255, 180), 1, AA)
+    cv2.putText(p, "[ARROWS] MOVE [C] CAM [H] HOME [T] AUTO", (24, height - 10), F, 0.5, (180, 255, 180), 1, AA)
     return scanlines(p)

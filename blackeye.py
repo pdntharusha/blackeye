@@ -378,6 +378,10 @@ def main():
         tg.send("🛡️ BLACKEYE ONLINE — system started.")
 
     web, qrs, qr_idx = None, [], -1
+    ptz_list = sorted(trackers)                     # keyboard control: which moving camera is selected
+    sel = {"i": 0}
+    ARROWS = {2424832: "left", 2555904: "right", 2490368: "up", 2621440: "down",     # Windows
+              65361: "left", 65363: "right", 65362: "up", 65364: "down"}          # Linux
     if cfg.get("web", True):
         try:
             web = Web(HERE, cfg.get("web_port", 8080), lambda: STATE, ptz_control)
@@ -572,6 +576,8 @@ def main():
                                    current_alert["views"].get(i, 0) > now, gpoly, cfg.get("gate_inside", "left"),
                                    (gate_state.state, gate_state.pct, cfg.get("gate_door")) if (gate_state and i == GATE) else None)
             live_p += p_; live_v += v_
+            if not HEADLESS and tracker and ptz_list and ptz_list[sel["i"] % len(ptz_list)] == i:
+                cv2.putText(v, "<ARROW KEYS>", (14, 82), hud.F, 0.5, hud.CYAN, 1, hud.AA)
             views.append(v)
 
         # announce vehicles once the plate is read (or after 5 s without a plate)
@@ -644,7 +650,21 @@ def main():
             cv2.imshow(hud.WIN, hud.qr_overlay(out, qr, url, web.clients, label))
         else:
             cv2.imshow(hud.WIN, out)
-        key = cv2.waitKey(1) & 0xFF
+        key_full = cv2.waitKeyEx(1)
+        key = key_full & 0xFF if key_full != -1 else 255
+        if ptz_list:                                 # move the selected camera from the keyboard
+            cam_no = ptz_list[sel["i"] % len(ptz_list)] + 1
+            if key_full in ARROWS:
+                ptz_control(cam_no, ARROWS[key_full])
+            elif key == ord("c"):
+                sel["i"] += 1
+            elif key == ord("h"):
+                ptz_control(cam_no, "home")
+            elif key == ord("t"):
+                tr = trackers[cam_no - 1]
+                ptz_control(cam_no, "auto_off" if tr.enabled else "auto_on")
+            elif key == ord(" "):
+                ptz_control(cam_no, "stop")
         if key == ord("g") and gate_state:
             calib["now"] = True
         if key == ord("m") and qrs:
