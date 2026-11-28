@@ -47,7 +47,7 @@ from ptz import PTZ, AutoTracker
 from webserver import Web
 from behavior import Behavior
 from plates import PlateReader
-from gate import GateZone
+from gate import GateZone, GateState
 import alerts as AL
 
 GATE = cfg.get("gate_tile", 1) - 1          # which view is the gate (1-4)
@@ -71,6 +71,8 @@ PLATE_VIEWS = cfg.get("plate_views", [cfg.get("gate_tile", 1)])
 db = sqlite3.connect(DB_PATH)
 db.execute("""CREATE TABLE IF NOT EXISTS events(
     id INTEGER PRIMARY KEY, time TEXT, kind TEXT, direction TEXT, plate TEXT, snapshot TEXT)""")
+db.execute("""CREATE TABLE IF NOT EXISTS gate_log(
+    id INTEGER PRIMARY KEY, time TEXT, state TEXT, percent INTEGER, by_person INTEGER, snapshot TEXT)""")
 db.execute("""CREATE TABLE IF NOT EXISTS alerts(
     id INTEGER PRIMARY KEY, time TEXT, type TEXT, view INTEGER, snapshot TEXT)""")
 db.commit()
@@ -183,7 +185,11 @@ ALERT_TEXT = {  # type: (screen text, Sinhala Telegram text, Sinhala voice)
     "fall":      ("PERSON FALLEN",   "🆘 කෙනෙක් වැටී ඇත!",          "අවධානයට! කෙනෙක් වැටිලා. කරුණාකර පරීක්ෂා කරන්න."),
     "fight":     ("POSSIBLE FIGHT",  "⚠️ ගැටුමක් විය හැක!",           "අවවාදයයි! ගැටුමක් හඳුනාගෙන ඇත."),
     "climbing":  ("FENCE CLIMBING",  "🧗 කෙනෙක් තාප්පය නගිනවා!",     "අවවාදයයි! තාප්පයෙන් බසින්න. ඔබව පටිගත වෙනවා."),
+    "gate_night": ("GATE OPENED AT NIGHT", "🚪 රෑ ගේට්ටුව ඇරියා!",      "අවවාදයයි! රාත්‍රියේ ගේට්ටුව විවෘත කළා."),
+    "gate_left_open": ("GATE LEFT OPEN", "🚪 ගේට්ටුව දිගු වේලාවක් ඇරලා", "ගේට්ටුව වසන්න අමතක වෙලා වගේ."),
 }
+GATE_SI = {"OPEN": "විවෘතයි", "PARTLY OPEN": "ටිකක් ඇරලා", "CLOSED": "වසා ඇත", "NOT SET": "set කර නැත"}
+GATE_VOICE = {"OPEN": "විවෘත කළා", "PARTLY OPEN": "ටිකක් ඇරියා", "CLOSED": "වැසුවා"}
 last_alert_at = {}
 current_alert = {"text": None, "until": 0, "views": {}}
 tg = None
@@ -260,6 +266,14 @@ def main():
     behavior = Behavior(cfg.get("loiter_seconds", 300), cfg.get("fence_lines", []), skip_views=trackers.keys())
     fence_at = {f["tile"] - 1: f["y"] for f in cfg.get("fence_lines", [])}
     gate_zone = GateZone(cfg["gate_zone"], cfg.get("gate_inside", "left")) if cfg.get("gate_zone") else None
+    gate_state = GateState(HERE, cfg["gate_zone"]) if gate_zone and cfg.get("gate_sensor", True) else None
+    GATE_OPEN_MIN = cfg.get("gate_open_alert_minutes", 10)
+    calib = {"now": False, "chat": None}
+    if gate_state:
+        have = [m for m, r in gate_state.refs.items() if r is not None]
+        splash.boot("GATE SENSOR  >>  " + (f"READY ({' + '.join(have).upper()})" if have else
+                    "NOT SET: when the gate is CLOSED press [G] (or Telegram /gateclosed)"),
+                    "OK" if have else "--")
     vmodels = {}
     if VMODEL:
         splash.boot(f"SRI LANKA VEHICLE AI  >>  CAR / VAN / THREE-WHEELER / PICKUP  ON CAM {VMODEL_VIEWS}")
@@ -280,6 +294,15 @@ def main():
     def tg_handler(text):
         cmd, _, arg = text.partition(" ")
         cmd = cmd.lower().split("@")[0]
+        if cmd == "/gateclosed":
+            if not gate_state:
+                return "Gate sensor is off (add gate_zone to config.json).", None
+            calib["now"] = True
+            return "🚪 ගේට්ටුව වසා ඇති විදිහ මතක තියාගත්තා. (ගේට්ටුව ළඟ කවුරුත් නැති විට මෙය කරන්න)", None
+        if cmd == "/gate":
+            if not gate_state:
+                return "Gate sensor is off.", None
+            return f"🚪 ගේට්ටුව: {GATE_SI.get(gate_state.state, gate_state.state)} ({gate_state.pct:.0%})", None
         if cmd in ("/snap", "/photo"):
             img = last_frame["img"]
             return ("📷 BLACKEYE live", cv2.imencode(".jpg", img)[1].tobytes()) if img is not None else ("No video", None)
@@ -293,9 +316,11 @@ def main():
             d = STATE
             return (f"🟢 BLACKEYE ONLINE\n👥 දැන් පේන මිනිසුන්: {d['persons']}\n🚗 දැන් පේන වාහන: {d['vehicles']}\n"
                     f"🅿️ ඇතුළේ වාහන: {d['inside']}\n🔢 අන්තිම plate: {d['last_plate'] or '--'}\n"
+                    f"🚪 ගේට්ටුව: {GATE_SI.get(gate_state.state, gate_state.state) if gate_state else '--'}\n"
                     f"🌙 Night guard: {'ARMED' if is_night() else 'standby'}"), None
         return ("🛡️ BLACKEYE commands:\n/status - දැන් තත්ත්වය\n/snap - live photo\n/today - අද වාර්තාව\n"
-                "/inside - ඇතුළේ ඇති වාහන\n/plate CAB-1234 - වාහනයක history"), None
+                "/inside - ඇතුළේ ඇති වාහන\n/plate CAB-1234 - වාහනයක history\n"
+                "/gate - ගේට්ටුවේ තත්ත්වය\n/gateclosed - ගේට්ටුව වසා ඇති විදිහ set කරන්න"), None
 
     if TCFG.get("token"):
         tg = AL.Telegram(TCFG["token"], TCFG.get("chat_ids", []), tg_handler)
@@ -453,6 +478,32 @@ def main():
                             db.commit(); plate_saved[key] = best; s, events, n_alerts = stats()
                 dets.append((int(box[0] * sx), int(box[1] * sy), int(box[2] * sx), int(box[3] * sy), label, name))
 
+            # --- gate open / closed sensor ---
+            if gate_state and i == GATE:
+                if calib["now"]:
+                    calib["now"] = False
+                    mode = gate_state.calibrate(tile)
+                    splash.boot(f"GATE SENSOR SET  >>  CLOSED GATE SAVED ({mode.upper()})")
+                    voice.say("ගේට්ටුව වසා ඇති විදිහ මතක තියාගත්තා.")
+                gev = gate_state.update(tile, [p[1] for p in persons] + [v_[1] for v_ in vehicles], now)
+                if gev:
+                    zone = gate_zone.poly(w, h).astype(np.float32)
+                    by = any(cv2.pointPolygonTest(zone, (float((b[0] + b[2]) / 2), float(b[3])), True) > -0.15 * w
+                             for _, b, _, _ in persons)
+                    t, path = save_snap(tile, f"gate_{gev.replace(' ', '_')}")
+                    db.execute("INSERT INTO gate_log(time,state,percent,by_person,snapshot) VALUES(?,?,?,?,?)",
+                               (t.strftime("%Y-%m-%d %H:%M:%S"), gev, int(gate_state.pct * 100), int(by), path))
+                    db.commit()
+                    si = GATE_SI[gev]
+                    voice.say(f"{'කෙනෙක් ' if by and gev != 'CLOSED' else ''}ගේට්ටුව {GATE_VOICE[gev]}")
+                    if tg:
+                        tg.send(f"🚪 ගේට්ටුව {si}  ({gate_state.pct:.0%})" + ("\n👤 කෙනෙක් ගේට්ටුව ළඟ" if by else "")
+                                + f"\n{t:%Y-%m-%d %H:%M:%S}", cv2.imencode(".jpg", tile)[1].tobytes())
+                    if night and gev != "CLOSED":
+                        raise_alert("gate_night", i, tile)
+                if gate_state.state in ("OPEN", "PARTLY OPEN") and now - gate_state.since > GATE_OPEN_MIN * 60:
+                    raise_alert("gate_left_open", i, tile, cooldown=GATE_OPEN_MIN * 60)
+
             # --- PTZ: follow the biggest person ---
             tracker = trackers.get(i)
             if tracker:
@@ -466,7 +517,8 @@ def main():
             p_, v_ = hud.draw_view(v, i + 1, i == GATE, dets, int(ly * sy) if (i == GATE and not gate_zone) else None,
                                    mboxes, tracker.active if tracker else None,
                                    int(fence_at[i] * hud.TH) if i in fence_at else None,
-                                   current_alert["views"].get(i, 0) > now, gpoly, cfg.get("gate_inside", "left"))
+                                   current_alert["views"].get(i, 0) > now, gpoly, cfg.get("gate_inside", "left"),
+                                   (gate_state.state, gate_state.pct) if (gate_state and i == GATE) else None)
             live_p += p_; live_v += v_
             views.append(v)
 
@@ -515,13 +567,15 @@ def main():
                                for t, tr in sorted(trackers.items())) or "OFF"
         side = hud.panel(grid.shape[0], s, events, fps, len(readers), len(tiles), live_p, live_v,
                          last_plate, motion_views, ptz_status, web.clients if web else None,
-                         night, n_alerts, alert_text)
+                         night, n_alerts, alert_text,
+                         (gate_state.state, gate_state.pct) if gate_state else None)
         out = np.hstack([grid, side])
         last_frame["img"] = out
 
         STATE.update(people_in=s[0], people_out=s[1], veh_in=s[2], veh_out=s[3], inside=s[4],
                      persons=live_p, vehicles=live_v, last_plate=last_plate, motion=motion_views,
-                     events=events, alerts_today=n_alerts, alert=alert_text)
+                     events=events, alerts_today=n_alerts, alert=alert_text,
+                     gate=(f"{gate_state.state} {gate_state.pct:.0%}" if gate_state else "--"))
         if web and web.clients > 0 and frame_no % 2 == 0:
             web.jpg = cv2.imencode(".jpg", cv2.resize(out, (1260, 540)), [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
 
@@ -539,6 +593,8 @@ def main():
         else:
             cv2.imshow(hud.WIN, out)
         key = cv2.waitKey(1) & 0xFF
+        if key == ord("g") and gate_state:
+            calib["now"] = True
         if key == ord("m") and qrs:
             qr_idx = qr_idx + 1 if qr_idx + 1 < len(qrs) else -1
         if key == ord("q") or window_closed():

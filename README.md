@@ -13,7 +13,7 @@ a Telegram bot, phone viewing by QR code, and a 24/7 Ubuntu server mode.
 |---|---|
 | Cameras | Finds RTSP streams automatically, splits each dual-lens feed into 2 views |
 | Detection | People (with pose skeleton) and Sri Lankan vehicles: car, van, three-wheeler, pickup, motorbike, bus, lorry |
-| Gate | Gate **zone** (area) for IN / OUT, plate-finder AI + Sri Lankan plate rules, snapshots, vehicles still inside |
+| Gate | Gate **open / partly open / closed** sensor, gate **zone** (area) for IN / OUT, plate-finder AI + Sri Lankan plate rules, snapshots, vehicles still inside |
 | Behaviour AI | Loitering, falls, fights, fence/wall climbing, motion detection |
 | Night guard | Intruder at night → camera siren + voice warning + Telegram photo |
 | PTZ | Moving lenses follow people and return to their start position 2 s after losing them |

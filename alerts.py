@@ -141,7 +141,8 @@ VEH_SI = {  # name: (a ..., the ...)
 VEH_SHORT = {"car": "කාර්", "van": "වෑන්", "three-wheeler": "ත්‍රීවීල්", "motorbike": "බයික්",
              "bus": "බස්", "lorry": "ලොරි", "pickup": "පිකප්"}
 ALERT_SI = {"intruder": "රාත්‍රී ආගන්තුකයන්", "loitering": "රැඳී සිටීම්", "fall": "වැටීම්",
-            "fight": "ගැටුම්", "climbing": "තාප්ප නැගීම්"}
+            "fight": "ගැටුම්", "climbing": "තාප්ප නැගීම්", "gate_night": "රෑ ගේට්ටුව ඇරීම්",
+            "gate_left_open": "ගේට්ටුව ඇරලා තැබීම්"}
 
 def today_report(db_path, day=None):
     db = sqlite3.connect(db_path)
@@ -169,6 +170,12 @@ def today_report(db_path, day=None):
     if peak:
         h = int(peak[0])
         lines.append(f"⏰ වැඩිම සෙනඟ: {h:02d}:00–{h + 1:02d}:00  (මිනිසුන් {peak[1]})")
+    try:
+        g_open = db.execute("SELECT COUNT(*) FROM gate_log WHERE state='OPEN' AND time LIKE ?", (day + "%",)).fetchone()[0]
+        g_part = db.execute("SELECT COUNT(*) FROM gate_log WHERE state='PARTLY OPEN' AND time LIKE ?", (day + "%",)).fetchone()[0]
+        lines.append(f"🚪 ගේට්ටුව: සම්පූර්ණයෙන් ඇරිය වාර {g_open}, ටිකක් ඇරිය වාර {g_part}")
+    except sqlite3.OperationalError:
+        pass
     lines.append("⚠️ අනතුරු ඇඟවීම්: " + ", ".join(f"{ALERT_SI[k]} {alerts.get(k, 0)}" for k in ALERT_SI))
     return "\n".join(lines)
 

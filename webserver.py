@@ -44,6 +44,7 @@ button{background:#000;color:#0f0;border:1px solid #0f0;font-family:inherit;padd
 <div class="box cy"><b id="plate">-</b><span>LAST PLATE</span></div>
 <div class="box"><b id="mot">-</b><span>MOTION</span></div>
 <div class="box alr"><b id="al">-</b><span>ALERTS TODAY</span></div>
+<div class="box"><b id="gate">-</b><span>GATE</span></div>
 </div>
 <div class="log alr" id="lastal" style="display:none"></div>
 <div class="log"><div class="h">[ EVENT LOG ]</div><div id="ev">waiting for data...</div></div>
@@ -55,7 +56,8 @@ function up(){fetch('/api?k='+K).then(function(r){return r.json()}).then(functio
  $('pin').textContent=d.people_in;$('pout').textContent=d.people_out;$('vin').textContent=d.veh_in;
  $('vout').textContent=d.veh_out;$('inside').textContent=d.inside;$('live').textContent=d.persons+' / '+d.vehicles;
  $('plate').textContent=d.last_plate||'--';$('mot').textContent=d.motion.length?d.motion.map(function(m){return 'CAM '+m}).join(', '):'--';
- $('al').textContent=d.alerts_today||0;var la=$('lastal');
+ $('al').textContent=d.alerts_today||0;$('gate').textContent=d.gate||'--';
+ $('gate').style.color=/^OPEN/.test(d.gate)?'#f33':/PARTLY/.test(d.gate)?'#fb0':'#0f0';var la=$('lastal');
  if(d.alert){la.style.display='block';la.textContent='!! ALERT !!  '+d.alert}else{la.style.display='none'}
  var ev=$('ev');ev.innerHTML='';d.events.forEach(function(e){var x=document.createElement('div');
   x.className=e[2]=='IN'?'in':'out';x.textContent=e[0].slice(11)+'  '+e[2]+'  '+e[1].toUpperCase()+'  '+(e[3]||'');ev.appendChild(x)});

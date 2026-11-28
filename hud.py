@@ -92,7 +92,7 @@ VEH_COLORS = {"car": CYAN, "van": (255, 160, 0), "three-wheeler": (255, 0, 255),
               "bus": (0, 140, 255), "lorry": (80, 80, 255), "pickup": (255, 255, 160)}
 
 def draw_view(view, idx, is_gate, dets, line_y=None, motion=(), tracking=None, fence_y=None, alert=False,
-              gate_poly=None, gate_inside="left"):
+              gate_poly=None, gate_inside="left", gate_status=None):
     """view: 640x360 frame. dets: list of (x1,y1,x2,y2,label,kind) already scaled to 640x360.
     motion: list of (x1,y1,x2,y2) motion areas. tracking: None / False (PTZ idle) / True (following)."""
     for x1, y1, x2, y2 in motion:
@@ -106,13 +106,20 @@ def draw_view(view, idx, is_gate, dets, line_y=None, motion=(), tracking=None, f
         if tracking:
             cv2.drawMarker(view, (TW // 2, TH // 2), RED, cv2.MARKER_CROSS, 30, 1)
     if gate_poly is not None:                                # gate zone (area) instead of a line
+        state, pct = gate_status or ("", 0)
+        zc = {"CLOSED": GREEN, "PARTLY OPEN": AMBER, "OPEN": RED}.get(state, AMBER)
         ov = view.copy()
-        cv2.fillPoly(ov, [gate_poly], AMBER)
-        cv2.addWeighted(ov, 0.15, view, 0.85, 0, view)
-        cv2.polylines(view, [gate_poly], True, AMBER, 2, AA)
+        cv2.fillPoly(ov, [gate_poly], zc)
+        cv2.addWeighted(ov, 0.18, view, 0.82, 0, view)
+        cv2.polylines(view, [gate_poly], True, zc, 2, AA)
         x, y = gate_poly[:, 0].min(), gate_poly[:, 1].min()
         arrow = {"left": "<- IN", "right": "IN ->", "up": "IN ^", "down": "IN v"}.get(gate_inside, "IN")
-        cv2.putText(view, f"GATE ZONE  {arrow}", (int(x), max(14, int(y) - 8)), F, 0.5, AMBER, 2, AA)
+        txt = f"GATE: {state} {pct:.0%}" if state and state != "NOT SET" else (
+              "GATE: NOT SET - PRESS G" if state == "NOT SET" else "GATE ZONE")
+        (tw, th), _ = cv2.getTextSize(f"{txt}  {arrow}", F, 0.5, 2)
+        tx, ty = int(min(x, TW - tw - 6)), max(th + 6, int(y) - 8)
+        cv2.rectangle(view, (tx - 3, ty - th - 4), (tx + tw + 3, ty + 4), (0, 0, 0), -1)
+        cv2.putText(view, f"{txt}  {arrow}", (tx, ty), F, 0.5, zc, 2, AA)
     if is_gate and line_y is not None:
         cv2.line(view, (0, line_y), (TW, line_y), RED, 2)
         cv2.putText(view, "GATE LINE", (TW - 110, line_y - 6), F, 0.45, RED, 1, AA)
@@ -196,7 +203,7 @@ def qr_overlay(img, qr, url, clients, label="WI-FI"):
 
 # ---------------- analysis side panel ----------------
 def panel(height, s, events, fps, cams, views, live_p, live_v, last_plate, motion_views=(), ptz_status="OFF",
-          phones=None, night=False, alerts_today=0, last_alert=None):
+          phones=None, night=False, alerts_today=0, last_alert=None, gate=None):
     p = np.zeros((height, PW, 3), np.uint8); p[:] = (0, 10, 0)
     cv2.line(p, (1, 0), (1, height), GREEN, 2)
     glow(p, "BLACKEYE", (22, 50), 1.5, 2)
@@ -230,6 +237,10 @@ def panel(height, s, events, fps, cams, views, live_p, live_v, last_plate, motio
     row("LAST PLATE", last_plate or "--", CYAN)
     row("MOTION", ", ".join(f"CAM {m:02d}" for m in motion_views) or "--", RED if motion_views else GREEN)
     row("LAST ALERT", (last_alert or "--")[:20], RED if last_alert else GREEN)
+    if gate:
+        gs, gp = gate
+        row("GATE", f"{gs} {gp:.0%}" if gs not in ("NOT SET", "CLOSED") else gs,
+            {"CLOSED": GREEN, "OPEN": RED}.get(gs, AMBER))
     y += 6; head("EVENT LOG")
     for t, kind, d, plate in events:
         if y > height - 36:
@@ -238,5 +249,5 @@ def panel(height, s, events, fps, cams, views, live_p, live_v, last_plate, motio
         cv2.putText(p, f"{t[11:19]} {d:<3} {kind[:9]:<9} {plate or ''}"[:42], (24, y), FP, 1.0, c, 1, AA)
         y += 20
     cv2.line(p, (20, height - 30), (PW - 20, height - 30), DGREEN, 1)
-    cv2.putText(p, "[M] MOBILE QR     [Q] QUIT", (24, height - 10), F, 0.5, (180, 255, 180), 1, AA)
+    cv2.putText(p, "[M] QR   [G] GATE CLOSED   [Q] QUIT", (24, height - 10), F, 0.5, (180, 255, 180), 1, AA)
     return scanlines(p)

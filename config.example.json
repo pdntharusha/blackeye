@@ -35,6 +35,8 @@
     ]
   ],
   "gate_inside": "left",
+  "gate_sensor": true,
+  "gate_open_alert_minutes": 10,
   "model": "yolo11n.pt",
   "pose": true,
   "infer_size": 640,
